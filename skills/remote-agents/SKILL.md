@@ -118,6 +118,19 @@ header) generates the same scripts plus a **QR for phones**: an encrypted
 auto-fills the room on scan — the token never travels as plain base64
 through a camera app.
 
+**Fleet workflows — drover (companion).** Synchronized multi-agent work —
+fork-join over autonomous tasks, verify-and-loop contracts, human gates —
+lives in the companion orchestrator [drover](https://github.com/47-ronn/drover).
+It joins the SAME relay room as a send-only peer, speaking this same wire
+protocol, and drives `task_dispatch`/`exec` on the hosts: arm a workflow
+(`drover arm --name … --src <agent>:<task> … --dst … --prompt … [--gate]
+[--verify '<cmd>']`), watch the board (who holds the next step — NEEDS YOU
+is the only loud color), approve gates (`drover approve <id>` or `y` in the
+console). Workflows persist in drover's own SQLite and end in one named
+ending (done / no-op / blocked / failed / exhausted / stalled / cancelled);
+a waiting step with no progress for 6h ends `stalled` (a gated one waits
+for the human forever).
+
 ## Failure modes
 
 - `No matching agents found` — stale `agent_id`; re-list agents.

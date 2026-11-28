@@ -34,6 +34,10 @@ over end-to-end-encrypted channels.
   `fleet_session_search` return ranked, cited snippets with a jump link to
   the exact context window — instant recall of past decisions, solutions, and
   failed approaches across the whole fleet.
+- **Workflow orchestration (companion)** — [drover](https://github.com/47-ronn/drover)
+  joins the same relay room as a send-only peer and drives this fleet through
+  synchronized workflows: fork-join over autonomous tasks, verify-and-loop
+  contracts, and human gates, all ending in one named ending.
 
 ## Architecture
 
