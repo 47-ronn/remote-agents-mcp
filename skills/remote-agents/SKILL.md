@@ -9,6 +9,12 @@ A peer-to-peer fleet of machines ("agents") connected to a relay room; every
 command is end-to-end encrypted (AES-256-GCM) — the relay sees only ciphertext.
 This MCP server is a **full peer**: it can drive every other host in the room.
 
+Agent-to-agent traffic is carried **by the agents themselves**: the relay only
+relays the control plane (commands, results, and tunnel **signaling**), while
+bulk data moves over a **direct p2p tunnel the agents punch** (UDP
+hole-punching → QUIC), with an automatic relay fallback when NAT blocks the
+punch.
+
 ## Core concepts
 
 - **agent_id** — almost every tool takes an optional `agent_id`. Omitted →
@@ -18,6 +24,12 @@ This MCP server is a **full peer**: it can drive every other host in the room.
 - **target** (fleet_* tools) — fan-out selector: `'all'`, comma-separated tags
   (`'backend,db'`), or `'os:linux'` / `'os:windows'`. One call runs everywhere,
   results come back per-host.
+- **p2p transport** — the relay is signaling + control plane only. For bulk
+  data (`send_file` / `sync_dir`) the two agents establish a **direct UDP
+  tunnel themselves** (hole-punching negotiated over relay signaling, QUIC on
+  top of the punched socket) and move bytes agent-to-agent — no server in the
+  data path. NAT in the way → transparent relay fallback. Both paths stay
+  E2E-encrypted (AES-256-GCM), and transfers are SHA-256 verified.
 - **safety modes** — each host has one: `plan` (read-only), `edit` (writes,
   backups), `bypass`, `disabled`. Check `get_info`; change with `set_mode`.
   A write on a host in `plan` mode fails — that's by design.
@@ -40,9 +52,9 @@ This MCP server is a **full peer**: it can drive every other host in the room.
 | Shell | `exec`, `fleet_exec` |
 | Files (one host) | `read_file`, `write_file`, `list_dir`, `file_search`, `file_stat` |
 | Files (fleet-wide) | `fleet_read`, `fleet_write`, `fleet_search` |
-| Transfers | `send_file`, `sync_dir`, `transfer_get` (direct UDP hole-punch, relay fallback) |
+| Transfers | `send_file`, `sync_dir`, `transfer_get` (direct p2p UDP/QUIC tunnel the agents punch; relay fallback) |
 | Git | `git_status/pull/commit/push` (one host), `fleet_git` (all hosts) |
-| Tunnels | `tunnel_start`, `tunnel_list`, `tunnel_stop` (Cloudflare quick tunnels) |
+| Tunnels (public URL) | `tunnel_start`, `tunnel_list`, `tunnel_stop` — Cloudflare quick tunnels: expose a **local port** at a public `*.trycloudflare.com` URL. This is *inbound sharing for humans*, NOT the agent-to-agent transport (that's the p2p tunnel above) |
 | Bootstrap | `share` — one-line sh/ps1 script that installs the latest binary on a fresh host and joins THIS room (config embedded as base64; `run --bootstrap <b64>` decodes it) |
 | tmux panes | `pane_start`, `pane_send`, `pane_read`, `pane_list`, `pane_kill` (persistent interactive terminals — see below) |
 | Host info | `get_info`, `set_mode`, `list_agents`, `fleet_update_check` |
@@ -71,8 +83,11 @@ processing use `mapreduce` with `workers` set to the number of hosts.
 failed approaches, then `session_get` with `around_seq` reads just the cited
 window — much cheaper than whole transcripts.
 
-**Transfers.** `send_file`/`sync_dir` go host→host directly (UDP
-hole-punching, SHA-256 verified) with relay fallback; poll `transfer_get`.
+**Transfers.** `send_file`/`sync_dir` are carried out **by the agents
+themselves over a p2p tunnel they create**: signaling goes over the relay, the
+two endpoints punch a direct UDP channel (QUIC inside it), and the bytes never
+touch a server — SHA-256 verified, E2E encrypted. If NAT blocks the punch, the
+transfer transparently falls back to the relay. Poll `transfer_get`.
 `sync_dir` supports `dry_run`, `checksum`, `delete`, and gitignore-flavored
 `exclude` patterns.
 
