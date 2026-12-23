@@ -282,6 +282,9 @@ fn decode_claude_dir(name: &str) -> String {
 /// see [`decode_claude_dir`]) so we only fall back to decoding it if no record
 /// carries a cwd.
 pub fn claude_session_cwd(id: &str) -> Option<PathBuf> {
+    if !valid_session_id(id) {
+        return None; // ids reach the filesystem as path components
+    }
     let root = claude_root()?;
     let file = std::fs::read_dir(&root)
         .ok()?
@@ -315,6 +318,9 @@ fn cwd_from_jsonl(content: &str) -> Option<String> {
 }
 
 fn claude_transcript(id: &str) -> Result<Vec<SessionMessage>> {
+    if !valid_session_id(id) {
+        bail!("invalid claude session id: {id:?}");
+    }
     let root = claude_root().context("no home dir")?;
     // Find <id>.jsonl under any project dir.
     let file = std::fs::read_dir(&root)
@@ -2044,7 +2050,28 @@ pub(crate) fn truncate(s: &str, n: usize) -> String {
 
 /// The resume runner for continuing a provider session non-interactively.
 /// The task prompt is appended by the autonomous runner.
+/// Session ids become path components (`<root>/<id>.jsonl`) and bare argv
+/// elements next to real CLI flags — validate before either is built.
+/// Same rule every filesystem-backed provider applies: no separators, no
+/// `..`, and (for the CLI runner) no leading `-` that would turn the id into
+/// an option.
+fn valid_session_id(id: &str) -> bool {
+    !id.is_empty() && !id.contains('/') && !id.contains('\\') && !id.contains("..")
+}
+
+/// Session ids passed to a provider CLI must additionally be plain tokens:
+/// alphanumerics plus `-`/`_`, never leading `-` (an id like
+/// `--dangerously-skip-permissions` would become a FLAG of the spawned CLI).
+fn valid_cli_session_id(id: &str) -> bool {
+    valid_session_id(id)
+        && !id.starts_with('-')
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
 pub fn resume_runner(provider: &str, id: &str) -> Result<Vec<String>> {
+    if !valid_cli_session_id(id) {
+        bail!("invalid session id '{id}'");
+    }
     match provider {
         "claude" => Ok(vec![
             "claude".into(),
@@ -2608,6 +2635,47 @@ mod tests {
         assert_eq!(cwd.as_deref(), Some("/repo"));
         assert_eq!(gemini_family_title(&p).as_deref(), Some("первый вопрос"));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn session_ids_with_traversal_or_flags_are_rejected() {
+        // claude was the one provider without an id check — a traversal id
+        // read arbitrary `*.jsonl` files, a flag-like id became an OPTION of
+        // the spawned CLI.
+        for bad in [
+            "../../../../.config/evil",
+            "a/../..",
+            "a\\b",
+            "",
+        ] {
+            assert!(
+                !valid_session_id(bad),
+                "session id {bad:?} must be invalid"
+            );
+            assert!(claude_transcript(bad).is_err(), "claude_transcript({bad:?})");
+            assert!(claude_session_cwd(bad).is_none(), "claude_session_cwd({bad:?})");
+        }
+        // CLI runner ids: no leading dash, no shell punctuation.
+        for bad in [
+            "--dangerously-skip-permissions",
+            "-c",
+            "x; rm -rf /",
+            "id with spaces",
+        ] {
+            assert!(
+                resume_runner("claude", bad).is_err(),
+                "resume id {bad:?} must be rejected"
+            );
+        }
+        // The real id grammars pass: claude UUIDs, opencode `ses_*`, codex.
+        for good in [
+            "9f1c2a34-1b2d-4c5e-a678-90abcdef1234",
+            "ses_abc123XYZ",
+            "e3b0c44298fc1c149afbf4c8996fb924",
+        ] {
+            assert!(valid_session_id(good), "{good:?}");
+            assert!(valid_cli_session_id(good), "{good:?}");
+        }
     }
 
     #[test]

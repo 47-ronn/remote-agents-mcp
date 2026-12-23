@@ -97,7 +97,7 @@ pub fn check_command_allowed(command: &str, mode: AgentMode, sec: &SecurityConfi
                 if !is_readonly_segment(seg, sec) {
                     bail!(
                         "Plan mode: '{}' is not an allowed read-only command",
-                        first_program(seg).unwrap_or("?")
+                        first_program(seg).unwrap_or_else(|| "?".to_string())
                     );
                 }
             }
@@ -115,16 +115,83 @@ fn split_segments(command: &str) -> impl Iterator<Item = &str> {
     command.split(['|', ';', '&', '\n'])
 }
 
-/// First token of a segment that is an actual program name (skipping leading
-/// `VAR=value` environment assignments), with any directory prefix stripped.
-fn first_program(segment: &str) -> Option<&str> {
-    for tok in segment.split_whitespace() {
-        if tok.contains('=') && !tok.starts_with('-') {
-            continue; // env assignment prefix, e.g. `LANG=C grep ...`
-        }
-        return Some(basename(tok));
+/// First token of a segment that is an actual program name — with leading
+/// `VAR=value` assignments and `env` wrappers unwrapped (see
+/// [`resolve_program`]), and any directory prefix stripped.
+fn first_program(segment: &str) -> Option<String> {
+    match resolve_program(segment) {
+        Resolved::Program(prog, _) => Some(prog),
+        _ => None,
     }
-    None
+}
+
+/// Is this token a `VAR=value` environment assignment prefix?
+fn is_assignment(tok: &str) -> bool {
+    tok.contains('=') && !tok.starts_with('-')
+}
+
+/// A segment resolved down to the program that will actually run.
+enum Resolved {
+    /// `<program> <rest…>` — the whitelist and subcommand checks judge these.
+    Program(String, Vec<String>),
+    /// Assignments only (`FOO=1 BAR=2`), or a wrapper reduced to its
+    /// print-only form (`env`, `env -u VAR`) — nothing user-chosen executes.
+    Nothing,
+    /// A wrapper form the checker refuses to interpret (unknown `env` flag):
+    /// reject rather than guess.
+    Opaque,
+}
+
+/// Find the program a segment executes, unwrapping `VAR=value` prefixes and
+/// `env` wrappers. `env <prog> <args>` EXECUTES `<prog>`, so the whitelist
+/// must judge the inner program — `env rm -rf x` must not pass just because
+/// `env` itself is whitelisted. Chained wrappers (`env FOO=1 env -i prog`)
+/// unwrap step by step; an unrecognized `env` flag is an `Opaque` reject
+/// (Plan mode favors safety over convenience).
+fn resolve_program(segment: &str) -> Resolved {
+    let mut tokens: Vec<&str> = segment.split_whitespace().collect();
+    loop {
+        match tokens.first().copied() {
+            Some(t) if is_assignment(t) => {
+                tokens.remove(0);
+            }
+            Some("env") => {
+                tokens.remove(0);
+                while let Some(&t) = tokens.first() {
+                    if is_assignment(t) {
+                        tokens.remove(0);
+                    } else if t == "-u" || t == "--unset" {
+                        // `-u` consumes the next token (the variable name).
+                        tokens.remove(0);
+                        if !tokens.is_empty() {
+                            tokens.remove(0);
+                        }
+                    } else if t == "-i" || t == "--ignore-environment" || t == "-"
+                        || t == "-0" || t == "--null"
+                    {
+                        tokens.remove(0);
+                    } else if t == "--" {
+                        tokens.remove(0);
+                        break;
+                    } else if t.starts_with("--") && t.contains('=') {
+                        tokens.remove(0); // `--VAR=value` form
+                    } else if t.starts_with('-') {
+                        return Resolved::Opaque; // unknown env flag — refuse to guess
+                    } else {
+                        break; // the program env will execute
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    match tokens.first() {
+        Some(prog) => Resolved::Program(
+            basename(prog).to_string(),
+            tokens[1..].iter().map(|s| s.to_string()).collect(),
+        ),
+        None => Resolved::Nothing,
+    }
 }
 
 fn basename(token: &str) -> &str {
@@ -132,27 +199,23 @@ fn basename(token: &str) -> &str {
 }
 
 fn is_readonly_segment(segment: &str, sec: &SecurityConfig) -> bool {
-    let mut tokens = segment.split_whitespace().peekable();
-
-    // Skip leading `VAR=value` assignments.
-    let prog = loop {
-        match tokens.next() {
-            Some(t) if t.contains('=') && !t.starts_with('-') => continue,
-            Some(t) => break basename(t),
-            None => return true, // assignments only / empty
-        }
+    let (prog, rest) = match resolve_program(segment) {
+        // A wrapper we can't interpret (unknown `env` flag) could still exec
+        // something — reject.
+        Resolved::Opaque => return false,
+        // Assignments only / print-only wrapper: nothing user-chosen runs.
+        Resolved::Nothing => return true,
+        Resolved::Program(prog, rest) => (prog, rest),
     };
 
-    if !sec.readonly_commands.iter().any(|c| c == prog) {
+    if !sec.readonly_commands.iter().any(|c| c == &prog) {
         return false;
     }
 
-    // Everything after the program name (for arg-aware subcommand checks).
-    let rest: Vec<&str> = tokens.collect();
     // Tools that can both read and write require a read-only subcommand.
     // The subcommand is the first non-flag token after the program.
-    let sub = rest.iter().find(|t| !t.starts_with('-')).map(|t| basename(t));
-    match prog {
+    let sub: Option<&str> = rest.iter().find(|t| !t.starts_with('-')).map(|t| basename(t));
+    match prog.as_str() {
         // `git`'s dual-use subcommands (branch/tag/config/remote/reflog) WRITE
         // when given arguments, so they need arg-aware inspection, not a flat
         // subcommand whitelist.
@@ -162,8 +225,13 @@ fn is_readonly_segment(segment: &str, sec: &SecurityConfig) -> bool {
         // Whitelisted, but each can write or run other commands via specific
         // flags/builtins — allow only when used purely for reading.
         "find" => find_is_readonly(segment),
-        "sed" => !sed_in_place(segment),
+        "sed" => !sed_in_place(segment) && !sed_writes_file(segment),
+        // `sort -o FILE` writes a file without shell redirection.
+        "sort" => !sort_writes(segment),
         "awk" | "gawk" | "mawk" => !segment.contains("system("),
+        // `env` never reaches here: `resolve_program` unwraps it (either down
+        // to the inner program or to `Nothing`). If a user whitelists some
+        // other exec-style wrapper (`nohup`, `xargs`…), that stays their call.
         _ => true,
     }
 }
@@ -175,22 +243,22 @@ fn is_readonly_segment(segment: &str, sec: &SecurityConfig) -> bool {
 /// listing/query form; with a write flag or a positional that names a new
 /// ref/value they mutate repo state, which Plan mode must reject. When a form is
 /// ambiguous we err toward rejection (Plan mode favors safety over convenience).
-fn git_is_readonly(rest: &[&str]) -> bool {
+fn git_is_readonly(rest: &[String]) -> bool {
     let Some(sub_pos) = rest.iter().position(|t| !t.starts_with('-')) else {
         return false; // bare `git` / only flags — nothing to read, deny
     };
-    let sub = basename(rest[sub_pos]);
-    let after = &rest[sub_pos + 1..]; // tokens following the subcommand
+    let sub = basename(&rest[sub_pos]);
+    let after: Vec<&str> = rest[sub_pos + 1..].iter().map(|t| t.as_str()).collect();
 
     if GIT_PURE_RO.contains(&sub) {
         return true;
     }
     match sub {
-        "branch" => git_branch_or_tag_ro(after, GIT_BRANCH_WRITE_FLAGS),
-        "tag" => git_branch_or_tag_ro(after, GIT_TAG_WRITE_FLAGS),
-        "config" => git_config_ro(after),
-        "remote" => git_remote_ro(after),
-        "reflog" => git_reflog_ro(after),
+        "branch" => git_branch_or_tag_ro(&after, GIT_BRANCH_WRITE_FLAGS),
+        "tag" => git_branch_or_tag_ro(&after, GIT_TAG_WRITE_FLAGS),
+        "config" => git_config_ro(&after),
+        "remote" => git_remote_ro(&after),
+        "reflog" => git_reflog_ro(&after),
         _ => false,
     }
 }
@@ -265,6 +333,65 @@ fn find_is_readonly(segment: &str) -> bool {
 fn sed_in_place(segment: &str) -> bool {
     segment.split_whitespace().any(|t| {
         t == "-i" || t.starts_with("-i") || t == "--in-place" || t.starts_with("--in-place=")
+    })
+}
+
+/// Does this sed segment write a file via the `w` / `W` script command?
+///
+/// `w FILE`, `s/x/y/w FILE`, `/re/w FILE`, `2w FILE` all write matched lines
+/// to a file with no `-i` and no shell redirection — invisible to every other
+/// check. `-f`/`--file` loads a script from a file whose content the checker
+/// cannot see, so it is rejected on sight too.
+fn sed_writes_file(segment: &str) -> bool {
+    let toks: Vec<&str> = segment.split_whitespace().collect();
+    if toks.iter().any(|t| *t == "-f" || *t == "--file" || t.starts_with("--file=")) {
+        return true;
+    }
+    toks.iter().any(|t| {
+        let script = if let Some(rest) = t.strip_prefix("--expression=") {
+            rest // `--expression=SCRIPT` carries the script inline
+        } else if t.starts_with('-') {
+            return false; // an option flag, not a script
+        } else {
+            t
+        };
+        sed_script_has_w(script)
+    })
+}
+
+/// Standalone `w`/`W` command detection inside one sed script token.
+///
+/// Only a `w` delimited LIKE a command counts: preceded by the token start, a
+/// `/`, a digit (line-address `2w`), `;`, `}` or a quote, AND followed by the
+/// token end, whitespace or a quote. A `w` delimited on BOTH sides — e.g. the
+/// replacement text in `s/o/w/g` — is a literal, not the write command.
+fn sed_script_has_w(script: &str) -> bool {
+    let b = script.as_bytes();
+    for (i, &c) in b.iter().enumerate() {
+        if c != b'w' && c != b'W' {
+            continue;
+        }
+        let prev_ok = i == 0
+            || matches!(b[i - 1], b'/' | b';' | b'}' | b'\'' | b'"')
+            || b[i - 1].is_ascii_digit();
+        let next_ok = i + 1 == b.len() || matches!(b[i + 1], b' ' | b'\t' | b'\'' | b'"');
+        if prev_ok && next_ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// `sort -o FILE` / `--output=FILE` writes a file — a write without shell
+/// redirection. Clustered short flags (`-ro FILE`) count too: no other `sort`
+/// short option contains a bare `o`, so a single-dash token with an `o` is
+/// treated as carrying `-o`.
+fn sort_writes(segment: &str) -> bool {
+    segment.split_whitespace().any(|t| {
+        t == "--output"
+            || t.starts_with("--output=")
+            || t.starts_with("-o")
+            || (t.starts_with('-') && !t.starts_with("--") && t.len() > 1 && t.contains('o'))
     })
 }
 
@@ -464,6 +591,62 @@ mod tests {
         let s = sec();
         assert!(check_command_allowed("rm file", AgentMode::Edit, &s).is_ok());
         assert!(check_command_allowed("mkfs.ext4 /dev/sdb", AgentMode::Edit, &s).is_err());
+    }
+
+    #[test]
+    fn plan_blocks_env_wrapper_exec() {
+        let s = sec();
+        // `env <prog>` EXECUTES <prog> — the whitelist must judge the inner
+        // program, not the wrapper.
+        assert!(check_command_allowed("env rm -rf data", AgentMode::Plan, &s).is_err());
+        assert!(check_command_allowed("env -i rm x", AgentMode::Plan, &s).is_err());
+        assert!(check_command_allowed("env -u FOO rm x", AgentMode::Plan, &s).is_err());
+        assert!(check_command_allowed("env FOO=1 env rm x", AgentMode::Plan, &s).is_err());
+        assert!(check_command_allowed("env rm", AgentMode::Plan, &s).is_err());
+        // Unknown env flag — refuse to guess what it executes.
+        assert!(check_command_allowed("env --split-strings rm x", AgentMode::Plan, &s).is_err());
+        // The legitimate read-only forms still pass…
+        assert!(check_command_allowed("env", AgentMode::Plan, &s).is_ok());
+        assert!(check_command_allowed("env LANG=C grep x f", AgentMode::Plan, &s).is_ok());
+        assert!(check_command_allowed("env -u FOO", AgentMode::Plan, &s).is_ok());
+        assert!(check_command_allowed("env -i", AgentMode::Plan, &s).is_ok());
+        // …and Edit is unaffected.
+        assert!(check_command_allowed("env rm x", AgentMode::Edit, &s).is_ok());
+    }
+
+    #[test]
+    fn plan_blocks_sort_output_write() {
+        let s = sec();
+        assert!(check_command_allowed("sort input -o ~/.bashrc", AgentMode::Plan, &s).is_err());
+        assert!(check_command_allowed("sort --output out f", AgentMode::Plan, &s).is_err());
+        assert!(check_command_allowed("sort -ro out f", AgentMode::Plan, &s).is_err());
+        assert!(check_command_allowed("sort -ofile f", AgentMode::Plan, &s).is_err());
+        // Pure reads still pass.
+        assert!(check_command_allowed("sort -n f", AgentMode::Plan, &s).is_ok());
+        assert!(check_command_allowed("sort f | head", AgentMode::Plan, &s).is_ok());
+        assert!(check_command_allowed("sort -u f", AgentMode::Plan, &s).is_ok());
+    }
+
+    #[test]
+    fn plan_blocks_sed_w_write() {
+        let s = sec();
+        // The `w` script command writes matched lines to a file.
+        assert!(check_command_allowed("sed 's/a/b/w /tmp/x' f", AgentMode::Plan, &s).is_err());
+        assert!(check_command_allowed("sed 'w /tmp/x' f", AgentMode::Plan, &s).is_err());
+        assert!(check_command_allowed("sed '/re/w out' f", AgentMode::Plan, &s).is_err());
+        assert!(check_command_allowed("sed '2w out' f", AgentMode::Plan, &s).is_err());
+        assert!(check_command_allowed("sed 's/a/b/W out' f", AgentMode::Plan, &s).is_err());
+        assert!(check_command_allowed("sed -e 'w out' f", AgentMode::Plan, &s).is_err());
+        assert!(check_command_allowed("sed --expression='w out' f", AgentMode::Plan, &s).is_err());
+        // A script from a file is content the checker cannot see — reject.
+        assert!(check_command_allowed("sed -f script.sed f", AgentMode::Plan, &s).is_err());
+        // A `w` delimited on both sides is replacement text, not the command.
+        assert!(check_command_allowed("sed 's/o/w/g' f", AgentMode::Plan, &s).is_ok());
+        assert!(check_command_allowed("sed 's/a/bw/' f", AgentMode::Plan, &s).is_ok());
+        assert!(check_command_allowed("sed -n '/w/p' f", AgentMode::Plan, &s).is_ok());
+        assert!(check_command_allowed("sed 'y/ab/wd/' f", AgentMode::Plan, &s).is_ok());
+        // Edit is unaffected.
+        assert!(check_command_allowed("sed 's/a/b/w out' f", AgentMode::Edit, &s).is_ok());
     }
 
     #[test]

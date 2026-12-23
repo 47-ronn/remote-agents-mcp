@@ -100,6 +100,16 @@ pub async fn execute(cmd: &Command, state: &AgentState) -> Result<CommandResult>
         }
 
         Command::SetMode { mode: new_mode } => {
+            // The mode system IS the agent's safety gate, so a remote flip to
+            // a more permissive mode is a privilege change in itself.
+            // `security.allowed_modes` (when non-empty) is the local cap on
+            // what a room peer may switch this host into — with it unset,
+            // every token-holder can (as before) request any mode.
+            if !sec.allowed_modes.is_empty() && !sec.allowed_modes.contains(new_mode) {
+                bail!(
+                    "mode {new_mode:?} is not permitted by security.allowed_modes on this host"
+                );
+            }
             info!("Switching mode {:?} -> {:?}", mode, new_mode);
             state.set_mode(*new_mode).await;
             Ok(CommandResult::Mode { mode: *new_mode })
@@ -240,6 +250,28 @@ pub async fn execute(cmd: &Command, state: &AgentState) -> Result<CommandResult>
         // run them on the blocking pool like the other CLI-backed handlers.
         Command::PaneStart { .. } | Command::PaneSend { .. } | Command::PaneRead { .. }
         | Command::PaneList | Command::PaneKill { .. } => {
+            // tmux pane tools drive REAL terminals on the host, so they get
+            // the same policy treatment as Exec — they must not be a side
+            // door around it:
+            //  - PaneStart types its initial `command` into a fresh shell →
+            //    the full command policy applies (Plan still admits
+            //    interactive read-only tools: `top`, `tail -f`, …).
+            //  - PaneStart's `cwd` is a path like any other.
+            //  - PaneSend injects arbitrary keystrokes into a LIVE shell —
+            //    it can execute anything, so it needs a write-capable mode.
+            //  - PaneKill destroys live sessions → write-capable mode.
+            //  - PaneRead / PaneList only observe → any mode.
+            if let Command::PaneStart { command: Some(command), .. } = cmd {
+                safety::check_command_allowed(command, mode, sec)?;
+            }
+            if let Command::PaneStart { cwd: Some(cwd), .. } = cmd {
+                safety::check_path_allowed(cwd, sec)?;
+            }
+            if matches!(cmd, Command::PaneSend { .. } | Command::PaneKill { .. })
+                && !mode.allows_write()
+            {
+                bail!("PaneSend/PaneKill can drive a live shell — they require Edit/Bypass mode");
+            }
             let cmd = cmd.clone();
             tokio::task::spawn_blocking(move || panes::execute(&cmd))
                 .await
@@ -662,6 +694,65 @@ mod tests {
             ))
             .to_string_lossy()
             .to_string()
+    }
+
+    #[tokio::test]
+    async fn set_mode_respects_allowed_modes_policy() {
+        // Default (empty list): any remote mode change is accepted — the
+        // historical behavior.
+        let s = state_in(AgentMode::Plan).await;
+        assert!(
+            execute(&Command::SetMode { mode: AgentMode::Bypass }, &s).await.is_ok()
+        );
+
+        // With a cap, flipping to a more permissive mode is refused locally.
+        let mut cfg = Config::default();
+        cfg.security.allowed_modes = vec![AgentMode::Plan, AgentMode::Edit];
+        let s = AgentState::new(cfg);
+        s.set_mode(AgentMode::Plan).await;
+        let err = execute(&Command::SetMode { mode: AgentMode::Bypass }, &s).await;
+        assert!(err.is_err(), "remote Bypass must be refused under the cap");
+        assert!(
+            execute(&Command::SetMode { mode: AgentMode::Edit }, &s).await.is_ok(),
+            "Edit is inside the cap"
+        );
+    }
+
+    #[tokio::test]
+    async fn pane_commands_are_policy_gated_not_a_side_door() {
+        // In Plan mode the pane tools must behave like their Exec equivalents:
+        // a write-capable initial command is refused by the command policy…
+        let s = state_in(AgentMode::Plan).await;
+        let r = execute(
+            &Command::PaneStart {
+                name: "x".into(),
+                command: Some("touch /tmp/pwned".into()),
+                cwd: None,
+            },
+            &s,
+        )
+        .await;
+        assert!(r.is_err(), "PaneStart command must pass the command policy");
+        // …and driving/killing a LIVE shell needs a write-capable mode (the
+        // gates bail before any tmux call, so no tmux is required here).
+        assert!(
+            execute(
+                &Command::PaneSend {
+                    target: "ra:x".into(),
+                    text: "id".into(),
+                    enter: true,
+                    keys: None,
+                },
+                &s,
+            )
+            .await
+            .is_err(),
+            "PaneSend must require Edit/Bypass"
+        );
+        assert!(
+            execute(&Command::PaneKill { target: "ra:x".into() }, &s).await.is_err(),
+            "PaneKill must require Edit/Bypass"
+        );
     }
 
     #[tokio::test]

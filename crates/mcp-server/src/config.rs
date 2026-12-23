@@ -184,6 +184,14 @@ pub struct SecurityConfig {
     #[serde(default = "default_denied_commands")]
     pub denied_commands: Vec<String>,
 
+    /// Modes this host may be switched INTO remotely via `SetMode`
+    /// (empty = no restriction, the historical behavior). The room token
+    /// gates WHO can talk to the agent; this caps WHAT they may turn it
+    /// into — e.g. `["plan", "edit"]` forbids remote Bypass/Disabled,
+    /// `["plan"]` pins a read-only box.
+    #[serde(default)]
+    pub allowed_modes: Vec<AgentMode>,
+
     /// Commands permitted in Plan (read-only) mode
     #[serde(default = "crate::safety::default_readonly_commands")]
     pub readonly_commands: Vec<String>,
@@ -253,6 +261,7 @@ impl Default for SecurityConfig {
             backup_dir: default_backup_dir(),
             max_backup_versions: 10,
             allowed_paths: Vec::new(),
+            allowed_modes: Vec::new(),
             denied_paths: default_denied_paths(),
             denied_commands: default_denied_commands(),
             readonly_commands: crate::safety::default_readonly_commands(),
@@ -698,6 +707,25 @@ mod tests {
 
         assert_eq!(config.relay_url, parsed.relay_url);
         assert_eq!(config.security.mode, parsed.security.mode);
+    }
+
+    #[test]
+    fn allowed_modes_parses_from_toml() {
+        // The SetMode cap is a local policy users write by hand — pin the
+        // exact lowercase format the enum serializes to.
+        let parsed: Config = toml::from_str(
+            r#"
+[security]
+allowed_modes = ["plan", "edit"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.security.allowed_modes,
+            vec![AgentMode::Plan, AgentMode::Edit]
+        );
+        // Empty (the default) = no restriction.
+        assert!(Config::default().security.allowed_modes.is_empty());
     }
 
     #[test]

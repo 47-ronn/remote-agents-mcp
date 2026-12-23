@@ -50,12 +50,59 @@ fn ensure_session() -> Result<()> {
     Ok(())
 }
 
-/// Sanitize a pane name into a tmux-safe window name (no `:`/`.` that would
-/// confuse target parsing).
+/// Sanitize a pane name into a tmux-safe window name. Besides the
+/// target-breaking `:`/`.`, also strip tmux **glob metacharacters** — tmux
+/// matches window names as patterns, so a name like `b*` would make later
+/// `-t` addressing bind to a different existing window.
 fn safe_name(name: &str) -> String {
     name.chars()
-        .map(|c| if c == ':' || c == '.' || c.is_whitespace() { '-' } else { c })
+        .map(|c| {
+            if matches!(c, ':' | '.' | '*' | '?' | '[' | ']' | '\\') || c.is_whitespace() {
+                '-'
+            } else {
+                c
+            }
+        })
         .collect()
+}
+
+/// Is the target explicitly scoped to our session (`ra:<window>[.<pane>]`)?
+/// Bare pane ids (`%N`) are session-global in tmux and need a live resolution
+/// (see [`confine_target`]); a bare window name would be resolved by tmux
+/// against an arbitrary "current" session — both are `false` here.
+fn is_ra_prefixed(t: &str) -> bool {
+    t.split(':').next() == Some(SESSION) && t.contains(':')
+}
+
+/// Confine a client-supplied pane target to this agent's `ra` session.
+/// Accepted: `ra:<window>[.<pane>]` (no glob metacharacters — our window
+/// names are sanitized) and bare pane ids (`%3`) that resolve into `ra`.
+/// Anything that could address the user's own terminals — another session
+/// (`user:0`), a bare name, `=ra`-prefixed or globbed targets — is rejected.
+fn confine_target(target: &str) -> Result<String> {
+    let t = target.trim();
+    if t.is_empty() {
+        bail!("pane target must not be empty");
+    }
+    if t.contains(':') && !is_ra_prefixed(t) {
+        bail!("pane target must stay in the '{SESSION}' session, got '{t}'");
+    }
+    if !t.contains(':') {
+        if !t.starts_with('%') {
+            bail!("pane target must be '{SESSION}:<window>' or a pane id (%N), got '{t}'");
+        }
+        // Resolve which session the pane id belongs to before driving it.
+        let owner = tmux(&["display", "-p", "-t", t, "#{session_name}"])?
+            .trim()
+            .to_string();
+        if owner != SESSION {
+            bail!("pane '{t}' belongs to session '{owner}', not '{SESSION}'");
+        }
+    }
+    if t.contains('*') || t.contains('?') || t.contains('[') {
+        bail!("pane target must not contain glob metacharacters: '{t}'");
+    }
+    Ok(t.to_string())
 }
 
 pub(crate) fn execute(cmd: &Command) -> Result<CommandResult> {
@@ -104,25 +151,27 @@ pub(crate) fn execute(cmd: &Command) -> Result<CommandResult> {
         }
 
         Command::PaneSend { target, text, enter, keys } => {
+            let target = confine_target(target)?;
             if !text.is_empty() {
-                tmux(&["send-keys", "-t", target, "-l", text])?;
+                tmux(&["send-keys", "-t", &target, "-l", text])?;
             }
             if let Some(k) = keys.as_deref() {
                 for key in k.split(',').map(str::trim).filter(|k| !k.is_empty()) {
-                    tmux(&["send-keys", "-t", target, key])?;
+                    tmux(&["send-keys", "-t", &target, key])?;
                 }
             }
             if *enter {
-                tmux(&["send-keys", "-t", target, "Enter"])?;
+                tmux(&["send-keys", "-t", &target, "Enter"])?;
             }
             Ok(CommandResult::Ok)
         }
 
         Command::PaneRead { target, history } => {
+            let target = confine_target(target)?;
             // `-S -<n>` reaches into scrollback; 0 history = visible screen only.
             let from = if *history == 0 { "-".to_string() } else { format!("-{}", *history) };
             let text = tmux(&[
-                "capture-pane", "-p", "-J", "-t", target, "-S", &from,
+                "capture-pane", "-p", "-J", "-t", &target, "-S", &from,
             ])?;
             Ok(CommandResult::PaneText { text })
         }
@@ -153,7 +202,8 @@ pub(crate) fn execute(cmd: &Command) -> Result<CommandResult> {
         Command::PaneKill { target } => {
             // Killing a window in our session kills the pane with it; for
             // targets inside other sessions, kill the pane only.
-            tmux(&["kill-pane", "-t", target])?;
+            let target = confine_target(target)?;
+            tmux(&["kill-pane", "-t", &target])?;
             Ok(CommandResult::Ok)
         }
 
@@ -170,6 +220,25 @@ mod tests {
         assert_eq!(safe_name("my chat: v2"), "my-chat--v2");
         assert_eq!(safe_name("a.b"), "a-b");
         assert_eq!(safe_name("ok_1-2"), "ok_1-2");
+        // tmux matches window names as GLOB patterns — a `b*` pane would
+        // later capture any b-prefixed window via `-t`.
+        assert_eq!(safe_name("b*"), "b-");
+        assert_eq!(safe_name("q?"), "q-");
+        assert_eq!(safe_name("[x]"), "-x-");
+    }
+
+    #[test]
+    fn pane_targets_are_confined_to_the_ra_session() {
+        // Explicit `ra:` scoping is the only directly-accepted form.
+        assert!(is_ra_prefixed("ra:build.0"));
+        assert!(is_ra_prefixed("ra:build"));
+        // Everything that could reach the user's own terminals is not.
+        assert!(!is_ra_prefixed("user:0")); // another session
+        assert!(!is_ra_prefixed("%3")); // session-global pane id (needs live resolution)
+        assert!(!is_ra_prefixed("build")); // bare name — tmux picks the "current" session
+        assert!(!is_ra_prefixed("=ra:win")); // exact-match form we never emit
+        assert!(!is_ra_prefixed("ra")); // session alone, no window part
+        assert!(!is_ra_prefixed(""));
     }
 
     #[test]
