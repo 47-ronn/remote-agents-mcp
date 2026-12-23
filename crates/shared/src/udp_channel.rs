@@ -152,6 +152,35 @@ mod channel_impl {
                         libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_SNDBUFFORCE, p, len);
                     }
                 }
+                // Windows-only: by default Winsock reports the ICMP
+                // "port unreachable" answer to a send as WSAECONNRESET (10054)
+                // on the NEXT recv/send of the same socket. During hole-punching
+                // we deliberately probe addresses that may be closed — the peer's
+                // NAT answer kills the socket and every punch after it fails
+                // with "connection forcibly reset". Disable the reporting
+                // (same ioctl libp2p/WebRTC/quinn use); best-effort.
+                #[cfg(target_os = "windows")]
+                {
+                    use std::os::windows::io::AsRawSocket;
+                    use windows_sys::Win32::Networking::WinSock::{SIO_UDP_CONNRESET, WSAIoctl};
+                    let sock = s.as_raw_socket() as usize;
+                    let mut disable: u32 = 0; // FALSE: stop surfacing resets
+                    let mut returned: u32 = 0;
+                    let rc = unsafe {
+                        WSAIoctl(
+                            sock,
+                            SIO_UDP_CONNRESET,
+                            &mut disable as *mut u32 as *const core::ffi::c_void,
+                            std::mem::size_of::<u32>() as u32,
+                            core::ptr::null_mut(),
+                            0,
+                            &mut returned,
+                            core::ptr::null_mut(),
+                            None,
+                        )
+                    };
+                    debug_assert!(rc == 0, "SIO_UDP_CONNRESET failed: {rc}");
+                }
                 s.set_nonblocking(true)?;
                 s.bind(&"0.0.0.0:0".parse::<SocketAddr>().unwrap().into())?;
                 UdpSocket::from_std(s.into())?
@@ -379,6 +408,13 @@ mod channel_impl {
                                 }
                             }
                         }
+                    }
+                    Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionReset => {
+                        // Windows surfaces a probe sent to a closed port as
+                        // WSAECONNRESET on the next recv — spurious for UDP.
+                        // (SIO_UDP_CONNRESET disables it at bind time; this is
+                        // the belt-and-braces path.) Keep probing.
+                        continue;
                     }
                     Ok(Err(e)) => return Err(e.into()),
                     Err(_) => {} // Timeout, continue probing
@@ -713,7 +749,15 @@ mod channel_impl {
                     return Ok(());
                 }
 
-                let (len, from) = self.socket.recv_from(&mut buf).await?;
+                let (len, from) = match self.socket.recv_from(&mut buf).await {
+                    Ok(v) => v,
+                    // Windows: WSAECONNRESET on a UDP socket is an ICMP
+                    // "port unreachable" from some earlier send — not a
+                    // disconnection. Drop it and keep the loop alive
+                    // (otherwise one stray ICMP kills the forwarder task).
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
+                    Err(e) => return Err(e.into()),
+                };
 
                 // We deliberately do NOT drop packets whose source differs from
                 // the confirmed peer endpoint. With multi-candidate punching the

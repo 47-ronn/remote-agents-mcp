@@ -47,3 +47,9 @@ udp = ["tokio", "quinn", "rustls", "rcgen"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+
+# Raw WinSock FFI for the SIO_UDP_CONNRESET ioctl (see `UdpChannel::new`).
+# `Win32_System_IO` is required because WSAIoctl's OVERLAPPED param type lives
+# in that module.
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock", "Win32_System_IO"] }
