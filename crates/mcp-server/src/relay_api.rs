@@ -5,7 +5,8 @@
 use crate::relay_controller::{AgentOutcome, ConnectionPool};
 use anyhow::Result;
 use remote_agents_shared::{AgentInfo, AgentMode, Command, CommandResult};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 
@@ -90,8 +91,19 @@ fn git_result_text(r: CommandResult) -> String {
 
 /// MCP Server state
 pub struct McpServer {
-    /// Connection pool to relay servers
-    connections: Arc<RwLock<ConnectionPool>>,
+    /// Connections to relay rooms, published copy-on-write: every tool call
+    /// clones the current snapshot out under a lock held for ONE statement,
+    /// then does its network round trip with no lock held.
+    ///
+    /// It used to be a plain `RwLock<ConnectionPool>` whose guard was held
+    /// through every dispatch and through the dial in `join_room`. Tokio's
+    /// RwLock is write-preferring, so one pending writer — a reconnect dial
+    /// taking 10-20 s — parked every reader, i.e. every MCP tool call.
+    connections: Arc<RwLock<Arc<ConnectionPool>>>,
+    /// Background join-retry task per room, so `leave_room` can stop it.
+    /// Without this a room whose relay never came back kept a task re-dialing
+    /// (with backoff) forever — even after the room was left.
+    retries: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
     /// This node's own peer id, stamped as the `initiator` on tasks it dispatches.
     self_id: Arc<RwLock<Option<String>>>,
 }
@@ -100,9 +112,16 @@ impl McpServer {
     /// Create a new MCP server instance
     pub fn new() -> Self {
         Self {
-            connections: Arc::new(RwLock::new(ConnectionPool::new())),
+            connections: Arc::new(RwLock::new(Arc::new(ConnectionPool::new()))),
             self_id: Arc::new(RwLock::new(None)),
+            retries: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The current pool snapshot. The lock is taken for the `Arc` clone only;
+    /// whatever the caller awaits afterwards runs on the snapshot.
+    async fn pool(&self) -> Arc<ConnectionPool> {
+        Arc::clone(&*self.connections.read().await)
     }
 
     /// Join a room on the relay server. `key` optionally overrides the
@@ -120,9 +139,37 @@ impl McpServer {
         if let Some(info) = &agent_info {
             *self.self_id.write().await = Some(info.id.clone());
         }
-        let mut pool = self.connections.write().await;
-        pool.connect(relay_url, room, token, key, agent_info, executor_state)
-            .await
+        if self.pool().await.contains_room(room) {
+            return Ok(format!("Already connected to room '{}'", room));
+        }
+        // Dial with NO pool lock held: this takes seconds, and the retry loop
+        // keeps re-dialing for minutes. The pool used to be write-locked for
+        // the whole dial, which parked every reader (every tool call) behind it.
+        let (msg, conn) =
+            ConnectionPool::dial(relay_url, room, token, key, agent_info, executor_state)
+                .await?;
+        // Publish copy-on-write, re-based on the LATEST snapshot so a room
+        // joined concurrently is not lost. If this room was connected while we
+        // were dialing, keep theirs and close ours.
+        let mut ours = Some(conn);
+        let mut raced = false;
+        {
+            let mut current = self.connections.write().await;
+            let mut next = (**current).clone();
+            if next.contains_room(room) {
+                raced = true;
+            } else if let Some(conn) = ours.take() {
+                next.insert_room(room, conn);
+            }
+            *current = Arc::new(next);
+        }
+        if raced {
+            if let Some(loser) = ours {
+                let _ = loser.close().await;
+            }
+            return Ok(format!("Already connected to room '{}'", room));
+        }
+        Ok(msg)
     }
 
     /// Join a room, retrying in the background if the relay is unreachable.
@@ -162,9 +209,11 @@ impl McpServer {
                 let relay_url = relay_url.to_string();
                 let token = token.to_string();
                 let key = key.map(str::to_string);
-                let room_task = room.to_string();
-                let room = room_task.clone();
-                tokio::spawn(async move {
+                let room = room.to_string();
+                // The task logs this label; `room` itself is the key it dials.
+                let room_label = room.clone();
+                let room_key = room.clone();
+                let retry = tokio::spawn(async move {
                     let mut backoff = crate::relay_controller::RECONNECT_MIN;
                     loop {
                         tokio::time::sleep(backoff).await;
@@ -189,12 +238,17 @@ impl McpServer {
                             Err(e) => {
                                 warn!(
                                     "Relay '{}' still unreachable ({}); retrying room '{}' in {:?}",
-                                    relay_url, e, room_task, backoff
+                                    relay_url, e, room_label, backoff
                                 );
                             }
                         }
                     }
                 });
+                // Replace (and stop) any earlier retry for this room.
+                let mut retries = self.retries.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(old) = retries.insert(room_key, retry) {
+                    old.abort();
+                }
                 Err(first)
             }
         }
@@ -202,8 +256,29 @@ impl McpServer {
 
     /// Leave a room
     pub async fn leave_room(&self, room: &str) -> Result<()> {
-        let mut pool = self.connections.write().await;
-        pool.disconnect(room).await
+        // Take the connection out under a lock held only for the map swap;
+        // the close message is sent after it (it can wait on the room's
+        // bounded channel).
+        let removed = {
+            let mut current = self.connections.write().await;
+            let mut next = (**current).clone();
+            let removed = next.remove_room(room);
+            *current = Arc::new(next);
+            removed
+        };
+        // Stop re-dialing a room we have left.
+        if let Some(retry) = self
+            .retries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(room)
+        {
+            retry.abort();
+        }
+        if let Some(conn) = removed {
+            conn.close().await?;
+        }
+        Ok(())
     }
 
     /// List agents in a room
@@ -211,7 +286,7 @@ impl McpServer {
         &self,
         room: &str,
     ) -> Result<Vec<remote_agents_shared::AgentInfo>> {
-        let pool = self.connections.read().await;
+        let pool = self.pool().await;
         pool.list_agents(room).await
     }
 
@@ -223,7 +298,7 @@ impl McpServer {
         room: &str,
         ids: &[String],
     ) -> std::collections::HashMap<String, bool> {
-        let pool = self.connections.read().await;
+        let pool = self.pool().await;
         pool.probe_liveness(room, ids).await
     }
 
@@ -235,7 +310,7 @@ impl McpServer {
         room: &str,
         command: remote_agents_shared::Command,
     ) -> Result<remote_agents_shared::CommandResult> {
-        let pool = self.connections.read().await;
+        let pool = self.pool().await;
         pool.source_transfer(room, command).await
     }
 
@@ -279,7 +354,7 @@ impl McpServer {
         target: remote_agents_shared::Target,
         command: remote_agents_shared::Command,
     ) -> Result<Vec<(String, remote_agents_shared::CommandResult)>> {
-        let pool = self.connections.read().await;
+        let pool = self.pool().await;
         pool.send_command(room, target, command).await
     }
 
@@ -292,7 +367,7 @@ impl McpServer {
         command: &str,
         timeout_ms: Option<u64>,
     ) -> Result<Vec<AgentOutcome>> {
-        let pool = self.connections.read().await;
+        let pool = self.pool().await;
         pool.send_command_fleet(
             room,
             target,
@@ -312,7 +387,7 @@ impl McpServer {
         target: remote_agents_shared::Target,
         path: &str,
     ) -> Result<Vec<AgentOutcome>> {
-        let pool = self.connections.read().await;
+        let pool = self.pool().await;
         pool.send_command_fleet(
             room,
             target,
@@ -333,7 +408,7 @@ impl McpServer {
         kind: remote_agents_shared::SearchKind,
         roots: Vec<String>,
     ) -> Result<Vec<AgentOutcome>> {
-        let pool = self.connections.read().await;
+        let pool = self.pool().await;
         pool.send_command_fleet(
             room,
             target,
@@ -357,7 +432,7 @@ impl McpServer {
         providers: Vec<String>,
         limit: Option<u32>,
     ) -> Result<Vec<AgentOutcome>> {
-        let pool = self.connections.read().await;
+        let pool = self.pool().await;
         pool.send_command_fleet(
             room,
             target,
@@ -378,7 +453,7 @@ impl McpServer {
         path: &str,
         content: &str,
     ) -> Result<Vec<AgentOutcome>> {
-        let pool = self.connections.read().await;
+        let pool = self.pool().await;
         pool.send_command_fleet(
             room,
             target,
@@ -406,7 +481,7 @@ impl McpServer {
         files: Vec<String>,
     ) -> Result<Vec<AgentOutcome>> {
         let command = build_git_command(op, repo, remote, branch, message, files)?;
-        let pool = self.connections.read().await;
+        let pool = self.pool().await;
         pool.send_command_fleet(room, target, command).await
     }
 
@@ -417,7 +492,7 @@ impl McpServer {
         agent_id: &str,
         path: &str,
     ) -> Result<String> {
-        let pool = self.connections.read().await;
+        let pool = self.pool().await;
         let results = pool
             .send_command(
                 room,
@@ -447,7 +522,7 @@ impl McpServer {
         path: &str,
         content: &str,
     ) -> Result<()> {
-        let pool = self.connections.read().await;
+        let pool = self.pool().await;
         pool.send_command(
             room,
             remote_agents_shared::Target::Agent {
@@ -472,7 +547,7 @@ impl McpServer {
         target: remote_agents_shared::Target,
         command: remote_agents_shared::Command,
     ) -> Result<Vec<(String, remote_agents_shared::CommandResult)>> {
-        let pool = self.connections.read().await;
+        let pool = self.pool().await;
         pool.send_command(room, target, command).await
     }
 
@@ -483,7 +558,7 @@ impl McpServer {
         agent_id: &str,
         mode: remote_agents_shared::AgentMode,
     ) -> Result<()> {
-        let pool = self.connections.read().await;
+        let pool = self.pool().await;
         pool.send_command(
             room,
             remote_agents_shared::Target::Agent {
@@ -502,7 +577,7 @@ impl McpServer {
         agent_id: &str,
         repo: &str,
     ) -> Result<remote_agents_shared::GitStatus> {
-        let pool = self.connections.read().await;
+        let pool = self.pool().await;
         let results = pool
             .send_command(
                 room,
@@ -572,7 +647,7 @@ impl McpServer {
         target: remote_agents_shared::Target,
         command: remote_agents_shared::Command,
     ) -> Result<Vec<(String, String)>> {
-        let pool = self.connections.read().await;
+        let pool = self.pool().await;
         let results = pool.send_command(room, target, command).await?;
         Ok(results
             .into_iter()
@@ -589,7 +664,7 @@ impl McpServer {
         cron: &str,
         command: &str,
     ) -> Result<()> {
-        let pool = self.connections.read().await;
+        let pool = self.pool().await;
         pool.send_command(
             room,
             remote_agents_shared::Target::Agent {
@@ -611,7 +686,7 @@ impl McpServer {
         room: &str,
         agent_id: &str,
     ) -> Result<Vec<remote_agents_shared::ScheduledTask>> {
-        let pool = self.connections.read().await;
+        let pool = self.pool().await;
         let results = pool
             .send_command(
                 room,
@@ -636,7 +711,7 @@ impl McpServer {
         prompt: &str,
     ) -> Result<String> {
         let initiator = self.self_id.read().await.clone();
-        let pool = self.connections.read().await;
+        let pool = self.pool().await;
         let results = pool
             .send_command(
                 room,
@@ -669,7 +744,7 @@ impl McpServer {
     ) -> Result<String> {
         let id = self.task_dispatch(room, agent_id, prompt).await?;
         let reminder = format!("remind-{}", id);
-        let pool = self.connections.read().await;
+        let pool = self.pool().await;
         pool.send_command(
             room,
             remote_agents_shared::Target::Agent {
@@ -695,7 +770,7 @@ impl McpServer {
         task_id: &str,
         timeout_ms: u64,
     ) -> Result<remote_agents_shared::AutonomousTask> {
-        let pool = self.connections.read().await;
+        let pool = self.pool().await;
         pool.task_wait(room, agent_id, task_id, timeout_ms).await
     }
 
@@ -706,7 +781,7 @@ impl McpServer {
         agent_id: &str,
         id: &str,
     ) -> Result<remote_agents_shared::AutonomousTask> {
-        let pool = self.connections.read().await;
+        let pool = self.pool().await;
         let results = pool
             .send_command(
                 room,
@@ -728,7 +803,7 @@ impl McpServer {
         room: &str,
         agent_id: &str,
     ) -> Result<Vec<remote_agents_shared::AutonomousTask>> {
-        let pool = self.connections.read().await;
+        let pool = self.pool().await;
         let results = pool
             .send_command(
                 room,
@@ -896,5 +971,67 @@ mod tests {
             timed_out: None,
         });
         assert!(other.contains("Exec"), "got: {other}");
+    }
+
+    /// A tool call must not queue behind a dial. `join_room` used to hold the
+    /// pool's WRITE lock for the whole dial, and tokio's RwLock is
+    /// write-preferring: every reader — every MCP tool call — then waited for
+    /// that one dial, for as long as the relay took to answer.
+    #[tokio::test]
+    async fn a_tool_call_does_not_wait_behind_a_dial_in_progress() {
+        // A "relay" that never answers: the kernel's listen backlog completes
+        // the TCP handshake, then the HTTP upgrade waits forever (dial_auth has
+        // no timeout of its own).
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay = format!("ws://{}", silent.local_addr().unwrap());
+
+        let mcp = Arc::new(McpServer::new());
+        let dial = tokio::spawn({
+            let mcp = Arc::clone(&mcp);
+            async move { mcp.join_room(&relay, "slow", "secret", None, None, None).await }
+        });
+        // Let the dial get going — on the old code, long enough to take the
+        // pool's write lock.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!dial.is_finished(), "the dial should still be in progress");
+
+        let listed = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            mcp.list_agents("other-room"),
+        )
+        .await
+        .expect("a tool call must not wait for the dial in progress");
+        assert!(listed.is_err(), "not connected to that room yet");
+
+        dial.abort();
+    }
+
+    /// `leave_room` stops the background re-dial of that room: a relay that
+    /// never came back used to leave a task re-dialing with backoff forever —
+    /// even after the room was left.
+    #[tokio::test]
+    async fn leaving_a_room_stops_its_background_retry() {
+        // A port that refuses connections, so the first dial fails at once and
+        // the retry task is spawned.
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay = format!("ws://{}", closed.local_addr().unwrap());
+        drop(closed);
+
+        let mcp = Arc::new(McpServer::new());
+        assert!(mcp
+            .join_room_with_retry(&relay, "room", "secret", None, None, None)
+            .await
+            .is_err());
+        {
+            let retries = mcp.retries.lock().unwrap();
+            let retry = retries.get("room").expect("a retry task must be registered");
+            assert!(!retry.is_finished(), "and still re-dialing");
+        }
+
+        mcp.leave_room("room").await.unwrap();
+        assert!(
+            mcp.retries.lock().unwrap().get("room").is_none(),
+            "leave_room must stop the retry task"
+        );
     }
 }

@@ -118,11 +118,27 @@ pub struct AgentOutcome {
 /// Holds the same [`HandlerShared`] context the WS and UDP inbound tasks run
 /// on, so a transfer can be SOURCED in this process (`source_transfer`) with
 /// the very maps, cipher and transport that the background tasks use.
-struct RoomConnection {
+#[derive(Clone)]
+pub(crate) struct RoomConnection {
     shared: HandlerShared,
 }
 
-/// Pool of connections to relay servers
+impl RoomConnection {
+    /// Ask the room's connection to close (best effort: bounded channel,
+    /// ignored if the loop is already gone).
+    pub(crate) async fn close(&self) -> Result<()> {
+        self.shared.tx.send(ClientMessage::Close).await?;
+        Ok(())
+    }
+}
+
+/// Pool of connections to relay servers.
+///
+/// Cheap to clone — a map of shared contexts, each a handful of `Arc`s. The MCP
+/// server publishes it copy-on-write precisely so that no caller ever holds a
+/// lock on it across a network round trip (see `relay_api::McpServer`): every
+/// method here takes `&self` and may await for as long as the operation needs.
+#[derive(Clone)]
 pub struct ConnectionPool {
     rooms: HashMap<String, RoomConnection>,
 }
@@ -134,26 +150,43 @@ impl ConnectionPool {
         }
     }
 
-    /// Connect to a room on the relay server. `key` optionally overrides the
-    /// token-derived end-to-end encryption key (must match the agents' key).
-    pub async fn connect(
-        &mut self,
+    /// Is a connection registered for `room`?
+    pub fn contains_room(&self, room: &str) -> bool {
+        self.rooms.contains_key(room)
+    }
+
+    /// Register a dialled connection. No duplicate check here: at most one
+    /// connection per room is decided by the caller, under its own lock.
+    pub(crate) fn insert_room(&mut self, room: &str, conn: RoomConnection) {
+        self.rooms.insert(room.to_string(), conn);
+    }
+
+    /// Take a room's connection out; the caller closes it.
+    pub(crate) fn remove_room(&mut self, room: &str) -> Option<RoomConnection> {
+        self.rooms.remove(room)
+    }
+
+    /// Dial a room on the relay and start its background tasks, returning the
+    /// connection. `key` optionally overrides the token-derived end-to-end
+    /// encryption key (must match the agents' key).
+    ///
+    /// This performs network IO, so it runs as a free function with NO pool
+    /// lock held: a dial takes seconds, and a caller retrying it may keep
+    /// trying for minutes — a lock held across that froze everyone else who
+    /// needed the pool.
+    pub(crate) async fn dial(
         relay_url: &str,
         room: &str,
         token: &str,
         key: Option<&str>,
-        // The node's own peer identity, advertised so this node is visible in
-        // the room's `list_agents` (peer model).
+        // The node's own peer identity, advertised so this node is visible in the
+        // room's `list_agents` (peer model).
         agent_info: Option<Box<AgentInfo>>,
         // Local executor state. When present, incoming commands from other peers
         // are executed here too — making this a full peer (executes + controls)
         // on a single connection, not a send-only controller.
         executor_state: Option<Arc<crate::state::AgentState>>,
-    ) -> Result<String> {
-        if self.rooms.contains_key(room) {
-            return Ok(format!("Already connected to room '{}'", room));
-        }
-
+    ) -> Result<(String, RoomConnection)> {
         ensure_crypto_provider();
         let cipher = Cipher::for_transport(token, key);
         warn_short_token(token);
@@ -381,18 +414,12 @@ impl ConnectionPool {
         // Request initial agent list
         tx.send(ClientMessage::ListAgents).await?;
 
-        self.rooms.insert(room.to_string(), RoomConnection { shared });
-
-        Ok(format!("Connected to room '{}' as session '{}'", room, session_id))
+        Ok((
+            format!("Connected to room '{}' as session '{}'", room, session_id),
+            RoomConnection { shared },
+        ))
     }
 
-    /// Disconnect from a room
-    pub async fn disconnect(&mut self, room: &str) -> Result<()> {
-        if let Some(conn) = self.rooms.remove(room) {
-            conn.shared.tx.send(ClientMessage::Close).await?;
-        }
-        Ok(())
-    }
 
     /// List agents in a room
     pub async fn list_agents(&self, room: &str) -> Result<Vec<AgentInfo>> {

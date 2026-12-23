@@ -57,7 +57,15 @@ struct Cli {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // Log through a NON-BLOCKING writer. The default subscriber writes to
+    // stdout synchronously: with a full pipe (slow journald, a piped consumer)
+    // the tokio worker thread that happens to log blocks until it drains — and
+    // every `tracing` call in an async context becomes a stall point under
+    // exactly the load that produces the lines. The guard flushes and joins the
+    // writer thread when `main` returns, so it must stay alive until then.
+    let (log_writer, _log_guard) = tracing_appender::non_blocking(std::io::stdout());
     tracing_subscriber::fmt()
+        .with_writer(log_writer)
         .with_env_filter(
             EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| EnvFilter::new("remote_agents_relay=info")),

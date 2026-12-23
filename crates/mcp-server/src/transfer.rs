@@ -13,10 +13,10 @@ use base64::Engine;
 use futures::stream::{FuturesUnordered, StreamExt};
 use remote_agents_shared::{TransferState, TransferVia, TransferStatus};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 
 /// How many transfer slices may be in flight at once. Stop-and-wait (window 1)
 /// caps throughput at slice/round-trip; a small window overlaps the per-slice
@@ -30,11 +30,20 @@ const TRANSFER_WINDOW: usize = 32;
 /// exploding the socket buffers or the receiver's write parallelism.
 pub const SYNC_PARALLEL_FILES: usize = 4;
 
+/// How many finished transfers stay queryable. A long-lived node never
+/// removed a `Done`/`Failed` entry, so the registry grew with every transfer
+/// it ever ran; the oldest finished ones are dropped past this bound (an
+/// in-flight transfer is never evicted).
+const MAX_FINISHED_TRANSFERS: usize = 256;
+
 /// In-memory registry of host↔host transfers this node initiated, polled via
 /// `TransferGet`. Cheap to clone (shared `Arc` in `AgentState`).
 #[derive(Default)]
 pub struct TransferStore {
     inner: RwLock<HashMap<String, TransferStatus>>,
+    /// Terminal transfers in completion order, oldest first (see
+    /// [`MAX_FINISHED_TRANSFERS`]).
+    finished: Mutex<VecDeque<String>>,
 }
 
 impl TransferStore {
@@ -96,6 +105,25 @@ impl TransferStore {
             t.state = TransferState::Done;
             t.bytes = t.total;
         }
+        self.retain_recent(id);
+    }
+
+    /// Bound the finished history: record `id` as finished and, past
+    /// [`MAX_FINISHED_TRANSFERS`], evict the oldest. The two locks are taken in
+    /// sequence, never nested.
+    fn retain_recent(&self, id: &str) {
+        let evict = {
+            let mut finished = self.finished.lock().unwrap();
+            finished.push_back(id.to_string());
+            if finished.len() > MAX_FINISHED_TRANSFERS {
+                finished.pop_front()
+            } else {
+                None
+            }
+        };
+        if let Some(old) = evict {
+            self.inner.write().unwrap().remove(&old);
+        }
     }
 
     /// Mark the transfer failed with a reason.
@@ -104,6 +132,7 @@ impl TransferStore {
             t.state = TransferState::Failed;
             t.error = Some(error.into());
         }
+        self.retain_recent(id);
     }
 
     /// Look up a transfer's status.
@@ -717,5 +746,37 @@ mod tests {
         // The bad file's dest was never written.
         let bad = tree.iter().find(|f| f.rel == "bad.bin").unwrap();
         assert!(!std::path::Path::new(&bad.dest).exists());
+    }
+
+    /// A long-lived node keeps only the most recent finished transfers; an
+    /// in-flight one is never evicted, and before the bound nothing is dropped.
+    #[test]
+    fn finished_history_is_bounded() {
+        let store = TransferStore::default();
+        for i in 0..MAX_FINISHED_TRANSFERS {
+            let id = format!("t{i}");
+            store.start(&id, 10);
+            store.done(&id);
+        }
+        assert!(store.get("t0").is_some(), "at the bound exactly, nothing is evicted yet");
+
+        // One still in flight while newer transfers finish…
+        store.start("in-flight", 10);
+        store.progress("in-flight", 5);
+        // …and enough new finished ones to push the oldest entries out.
+        for i in 0..50 {
+            let id = format!("n{i}");
+            store.start(&id, 10);
+            store.fail(&id, "boom");
+        }
+
+        assert!(store.get("t0").is_none(), "the oldest finished transfer is evicted");
+        assert!(store.get("t49").is_none());
+        assert!(store.get("t50").is_some(), "the 50 newest of the first batch survive");
+        assert!(store.get("n49").is_some());
+        assert!(store.get("in-flight").is_some(), "an in-flight transfer is never evicted");
+        assert!(matches!(store.get("in-flight").unwrap().state, TransferState::Running));
+        let live = store.inner.read().unwrap().len();
+        assert_eq!(live, MAX_FINISHED_TRANSFERS + 1, "bounded history + the in-flight one");
     }
 }

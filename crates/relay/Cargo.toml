@@ -17,6 +17,8 @@ serde_json = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+# Non-blocking log writer: a full stdout pipe must not stall a runtime worker.
+tracing-appender = "0.2"
 clap = { workspace = true }
 uuid = { workspace = true }
 

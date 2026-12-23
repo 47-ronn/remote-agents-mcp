@@ -25,8 +25,10 @@ pub struct Scheduler {
     /// In-memory baseline (last fire / load time) per task, so past cron
     /// occurrences before the agent started are not retro-fired.
     baseline: RwLock<HashMap<String, DateTime<Utc>>>,
-    /// SQLite connection (wrapped for Sync; ops are short and local).
-    db: Mutex<Connection>,
+    /// SQLite connection, shared with the blocking pool: rusqlite is blocking
+    /// (a write can stall on disk or on the database lock), so every statement
+    /// runs inside `spawn_blocking` on an owned clone of this handle.
+    db: Arc<Mutex<Connection>>,
 }
 
 impl Scheduler {
@@ -49,7 +51,7 @@ impl Scheduler {
         Self {
             tasks: RwLock::new(tasks),
             baseline: RwLock::new(HashMap::new()),
-            db: Mutex::new(conn),
+            db: Arc::new(Mutex::new(conn)),
         }
     }
 
@@ -71,7 +73,7 @@ impl Scheduler {
             run_count: 0,
         };
 
-        self.db_upsert(&task)?;
+        self.db_upsert(task.clone()).await?;
         {
             let mut tasks = self.tasks.write().await;
             tasks.insert(name.to_string(), task);
@@ -92,7 +94,7 @@ impl Scheduler {
             bail!("no scheduled task named '{}'", name);
         }
         self.baseline.write().await.remove(name);
-        self.db_delete(name)?;
+        self.db_delete(name.to_string()).await?;
         info!("Scheduled task '{}' removed", name);
         Ok(())
     }
@@ -103,44 +105,64 @@ impl Scheduler {
     }
 
     // --- SQLite helpers ----------------------------------------------------
+    //
+    // rusqlite is blocking: a write can stall on disk or on the database lock,
+    // and every caller is async. Each statement therefore runs on the blocking
+    // pool, owning a clone of the connection handle — nothing is held on the
+    // runtime while SQLite works.
 
-    fn db_upsert(&self, task: &ScheduledTask) -> Result<()> {
-        let conn = self.db.lock().unwrap();
-        conn.execute(
-            "INSERT INTO scheduled_tasks (name, cron, command, last_run, run_count)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(name) DO UPDATE SET
-                cron = excluded.cron,
-                command = excluded.command,
-                last_run = excluded.last_run,
-                run_count = excluded.run_count",
-            rusqlite::params![
-                task.name,
-                task.cron,
-                task.command,
-                task.last_run.map(|v| v as i64),
-                task.run_count as i64,
-            ],
-        )
-        .context("upsert scheduled task")?;
-        Ok(())
+    async fn db_upsert(&self, task: ScheduledTask) -> Result<()> {
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO scheduled_tasks (name, cron, command, last_run, run_count)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(name) DO UPDATE SET
+                    cron = excluded.cron,
+                    command = excluded.command,
+                    last_run = excluded.last_run,
+                    run_count = excluded.run_count",
+                rusqlite::params![
+                    task.name,
+                    task.cron,
+                    task.command,
+                    task.last_run.map(|v| v as i64),
+                    task.run_count as i64,
+                ],
+            )
+            .context("upsert scheduled task")?;
+            Ok(())
+        })
+        .await
+        .context("scheduled task db task panicked")?
     }
 
-    fn db_delete(&self, name: &str) -> Result<()> {
-        let conn = self.db.lock().unwrap();
-        conn.execute("DELETE FROM scheduled_tasks WHERE name = ?1", [name])
-            .context("delete scheduled task")?;
-        Ok(())
+    async fn db_delete(&self, name: String) -> Result<()> {
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || {
+            let conn = db.lock().unwrap();
+            conn.execute("DELETE FROM scheduled_tasks WHERE name = ?1", [name])
+                .context("delete scheduled task")?;
+            Ok(())
+        })
+        .await
+        .context("scheduled task db task panicked")?
     }
 
-    fn db_update_stats(&self, name: &str, last_run: u64, run_count: u64) -> Result<()> {
-        let conn = self.db.lock().unwrap();
-        conn.execute(
-            "UPDATE scheduled_tasks SET last_run = ?2, run_count = ?3 WHERE name = ?1",
-            rusqlite::params![name, last_run as i64, run_count as i64],
-        )
-        .context("update scheduled task stats")?;
-        Ok(())
+    async fn db_update_stats(&self, name: String, last_run: u64, run_count: u64) -> Result<()> {
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "UPDATE scheduled_tasks SET last_run = ?2, run_count = ?3 WHERE name = ?1",
+                rusqlite::params![name, last_run as i64, run_count as i64],
+            )
+            .context("update scheduled task stats")?;
+            Ok(())
+        })
+        .await
+        .context("scheduled task db task panicked")?
     }
 
     // --- run loop ----------------------------------------------------------
@@ -160,12 +182,12 @@ impl Scheduler {
         let mut ticker = tokio::time::interval(Duration::from_secs(1));
         loop {
             ticker.tick().await;
-            self.tick().await;
+            Arc::clone(&self).tick().await;
         }
     }
 
     /// Evaluate every task once and fire those that are due.
-    async fn tick(&self) {
+    async fn tick(self: Arc<Self>) {
         let now = Utc::now();
 
         // Determine which tasks are due (collect to avoid holding the lock
@@ -203,39 +225,50 @@ impl Scheduler {
             // same due window.
             self.baseline.write().await.insert(task.name.clone(), now);
 
-            info!("Running scheduled task '{}': {}", task.name, task.command);
-            match crate::executor::run_shell(&task.command).await {
-                Ok((stdout, stderr, code)) => {
-                    debug!(
-                        "Task '{}' exited {} ({} bytes out, {} bytes err)",
-                        task.name,
-                        code,
-                        stdout.len(),
-                        stderr.len()
-                    );
-                    if code != 0 {
-                        warn!("Task '{}' exited non-zero: {}", task.name, stderr.trim());
-                    }
-                }
-                Err(e) => error!("Task '{}' failed to run: {}", task.name, e),
-            }
+            // Each due task runs in its own task. Firing them one after another
+            // meant a single long command (up to the 300 s exec timeout) held
+            // every other due task behind it.
+            let sched = Arc::clone(&self);
+            tokio::spawn(async move { sched.fire(task, now).await });
+        }
+    }
 
-            // Record run stats in memory + SQLite.
-            let new_count = {
-                let mut tasks = self.tasks.write().await;
-                if let Some(t) = tasks.get_mut(&task.name) {
-                    t.last_run = Some(now.timestamp_millis() as u64);
-                    t.run_count += 1;
-                    t.run_count
-                } else {
-                    continue; // removed mid-run
+    /// Run one due task and record its stats.
+    async fn fire(self: Arc<Self>, task: ScheduledTask, now: DateTime<Utc>) {
+        info!("Running scheduled task '{}': {}", task.name, task.command);
+        match crate::executor::run_shell(&task.command).await {
+            Ok((stdout, stderr, code)) => {
+                debug!(
+                    "Task '{}' exited {} ({} bytes out, {} bytes err)",
+                    task.name,
+                    code,
+                    stdout.len(),
+                    stderr.len()
+                );
+                if code != 0 {
+                    warn!("Task '{}' exited non-zero: {}", task.name, stderr.trim());
                 }
-            };
-            if let Err(e) =
-                self.db_update_stats(&task.name, now.timestamp_millis() as u64, new_count)
-            {
-                warn!("Failed to persist run stats for '{}': {}", task.name, e);
             }
+            Err(e) => error!("Task '{}' failed to run: {}", task.name, e),
+        }
+
+        // Record run stats in memory + SQLite.
+        let stats_for = task.name.clone();
+        let new_count = {
+            let mut tasks = self.tasks.write().await;
+            if let Some(t) = tasks.get_mut(&task.name) {
+                t.last_run = Some(now.timestamp_millis() as u64);
+                t.run_count += 1;
+                t.run_count
+            } else {
+                return; // removed mid-run
+            }
+        };
+        if let Err(e) = self
+            .db_update_stats(task.name, now.timestamp_millis() as u64, new_count)
+            .await
+        {
+            warn!("Failed to persist run stats for '{}': {}", e, stats_for);
         }
     }
 }
@@ -355,7 +388,7 @@ mod tests {
     #[tokio::test]
     async fn tick_fires_due_task() {
         let path = fresh_path("tick-due");
-        let sched = Scheduler::load(path.clone());
+        let sched = Arc::new(Scheduler::load(path.clone()));
         sched.add("ping", "* * * * * *", "true").await.unwrap();
 
         // `add` sets the baseline to now; rewind it so the per-second schedule is
@@ -366,11 +399,19 @@ mod tests {
             .await
             .insert("ping".to_string(), Utc::now() - chrono::Duration::seconds(5));
 
-        sched.tick().await;
+        Arc::clone(&sched).tick().await;
 
-        let task = &sched.list().await[0];
-        assert_eq!(task.run_count, 1, "due task should have fired once");
-        assert!(task.last_run.is_some());
+        // Each due task runs in its own task, so the stats land shortly AFTER
+        // the tick returns.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while sched.list().await[0].run_count != 1 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "due task should have fired once"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(sched.list().await[0].last_run.is_some());
 
         let _ = std::fs::remove_file(&path);
     }
@@ -378,11 +419,13 @@ mod tests {
     #[tokio::test]
     async fn tick_skips_task_not_yet_due() {
         let path = fresh_path("tick-skip");
-        let sched = Scheduler::load(path.clone());
+        let sched = Arc::new(Scheduler::load(path.clone()));
         // Daily at 03:00; baseline is now, so it isn't due this tick.
         sched.add("nightly", "0 0 3 * * *", "true").await.unwrap();
 
-        sched.tick().await;
+        // Give a (wrongly) fired task ample time to record its stats.
+        Arc::clone(&sched).tick().await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 
         assert_eq!(sched.list().await[0].run_count, 0, "not-due task must not fire");
 

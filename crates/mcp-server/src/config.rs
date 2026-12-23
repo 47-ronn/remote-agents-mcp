@@ -5,6 +5,8 @@ use remote_agents_shared::AgentMode;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
@@ -483,10 +485,28 @@ fn update_available_from(cache_body: Option<&str>) -> Option<String> {
     }
 }
 
+/// How long a read of the launcher's version cache stays valid.
+const UPDATE_CACHE_TTL: Duration = Duration::from_secs(5);
+
 /// The newer published version available for this host, if any (from the
 /// launcher-written cache; see [`latest_version_path`]).
+///
+/// Memoized for [`UPDATE_CACHE_TTL`]: the launcher rewrites that file at most
+/// once per process start, but `build_agent_info` — called on connect, on
+/// every mode change and for `GetInfo` — used to re-read it each time, a
+/// blocking read on the async runtime thread.
 pub fn update_available() -> Option<String> {
-    update_available_from(fs::read_to_string(latest_version_path()).ok().as_deref())
+    static CACHE: Mutex<Option<(Instant, Option<String>)>> = Mutex::new(None);
+    // A cache: a poisoned lock holds nothing worth failing over.
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, v)) = &*cache {
+        if at.elapsed() < UPDATE_CACHE_TTL {
+            return v.clone();
+        }
+    }
+    let v = update_available_from(fs::read_to_string(latest_version_path()).ok().as_deref());
+    *cache = Some((Instant::now(), v.clone()));
+    v
 }
 
 /// A stable agent id that survives restarts. Reads the id file if present and

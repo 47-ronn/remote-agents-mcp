@@ -20,6 +20,20 @@ pub async fn run_shell(command: &str) -> Result<(String, String, i32)> {
 }
 
 /// Execute a command against the current agent state and return the result.
+/// Run a blocking operation on the blocking pool, flattening the join and the
+/// inner result.
+///
+/// rusqlite is blocking (disk, the database lock) and so are the on-disk
+/// session scans — while `execute` runs on the async runtime. A store call
+/// awaited inline here stalled a runtime worker thread.
+async fn offload<T: Send + 'static>(
+    op: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(op)
+        .await
+        .map_err(|e| anyhow::anyhow!("blocking task panicked: {e}"))?
+}
+
 pub async fn execute(cmd: &Command, state: &AgentState) -> Result<CommandResult> {
     let mode = state.mode().await;
     let sec = &state.config.security;
@@ -218,25 +232,30 @@ pub async fn execute(cmd: &Command, state: &AgentState) -> Result<CommandResult>
             if !store.enabled() {
                 bail!("autonomous mode is not enabled on this host");
             }
-            let id = store.dispatch(prompt, initiator.clone())?;
+            let (prompt, initiator) = (prompt.to_string(), initiator.clone());
+            let id = offload(move || store.dispatch(&prompt, initiator)).await?;
             Ok(CommandResult::TaskQueued { id })
         }
 
         Command::TaskGet { id } => {
             let store = state.autonomous();
-            match store.get(id)? {
+            let (store_id, lookup) = (id.clone(), id.clone());
+            match offload(move || store.get(&store_id)).await? {
                 Some(task) => Ok(CommandResult::Task { task }),
-                None => bail!("no autonomous task '{}'", id),
+                None => bail!("no autonomous task '{}'", lookup),
             }
         }
 
         Command::TaskList => {
-            let tasks = state.autonomous().list()?;
+            let store = state.autonomous();
+            let tasks = offload(move || store.list()).await?;
             Ok(CommandResult::TaskList { tasks })
         }
 
         Command::TaskCancel { id } => {
-            let task = state.autonomous().cancel(id)?;
+            let store = state.autonomous();
+            let store_id = id.clone();
+            let task = offload(move || store.cancel(&store_id)).await?;
             Ok(CommandResult::Task { task })
         }
 
@@ -331,15 +350,23 @@ pub async fn execute(cmd: &Command, state: &AgentState) -> Result<CommandResult>
             if !store.enabled() {
                 bail!("autonomous mode is not enabled on this host");
             }
-            let runner = crate::sessions::resume_runner(provider, id)?;
-            // `claude --resume <id>` only finds the session within the project
-            // that maps to its cwd, so resume from the session's recorded dir.
-            let cwd = if provider == "claude" {
-                crate::sessions::claude_session_cwd(id)
-            } else {
-                None
-            };
-            let new_id = store.dispatch_with_runner(prompt, None, Some(runner), cwd)?;
+            // `resume_runner` is pure, but `claude_session_cwd` scans the
+            // session store on disk and the dispatch writes SQLite — all
+            // blocking, so the whole step runs on the blocking pool.
+            let (provider, id) = (provider.clone(), id.clone());
+            let prompt = prompt.to_string();
+            let new_id = offload(move || {
+                let runner = crate::sessions::resume_runner(&provider, &id)?;
+                // `claude --resume <id>` only finds the session within the project
+                // that maps to its cwd, so resume from the session's recorded dir.
+                let cwd = if provider == "claude" {
+                    crate::sessions::claude_session_cwd(&id)
+                } else {
+                    None
+                };
+                store.dispatch_with_runner(&prompt, None, Some(runner), cwd)
+            })
+            .await?;
             Ok(CommandResult::TaskQueued { id: new_id })
         }
 

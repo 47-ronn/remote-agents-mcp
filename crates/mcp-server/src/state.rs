@@ -158,9 +158,20 @@ impl AgentState {
     /// here rather than to the session the operator set to `edit`). Falls back
     /// to the in-memory view if the file is absent/unreadable.
     pub async fn mode(&self) -> AgentMode {
-        if let Some(path) = &self.mode_path {
-            if let Some(m) = read_mode_file(path) {
-                *self.mode.write().await = m;
+        if let Some(path) = self.mode_path.clone() {
+            // Tiny file, but still a blocking read on a hot path (once per
+            // command): keep it off the runtime thread, so a slow disk can
+            // never stall a worker.
+            let from_file =
+                tokio::task::spawn_blocking(move || read_mode_file(&path)).await.ok().flatten();
+            if let Some(m) = from_file {
+                // Publish into the in-memory view only when it actually
+                // changed. This took the WRITE lock on every call, so all
+                // concurrent `mode()` calls serialized behind each other and
+                // rewrote the same value for nothing.
+                if *self.mode.read().await != m {
+                    *self.mode.write().await = m;
+                }
                 return m;
             }
         }
@@ -171,8 +182,9 @@ impl AgentState {
     /// an UpdateAgent message to the relay. For a persistent state this also
     /// writes the shared machine-wide mode file so sibling sessions converge.
     pub async fn set_mode(&self, mode: AgentMode) {
-        if let Some(path) = &self.mode_path {
-            write_mode_file(path, mode);
+        if let Some(path) = self.mode_path.clone() {
+            // The file goes first (siblings converge on it), off the runtime thread.
+            let _ = tokio::task::spawn_blocking(move || write_mode_file(&path, mode)).await;
         }
         *self.mode.write().await = mode;
         // Notify connection loop to send UpdateAgent; ignore send errors

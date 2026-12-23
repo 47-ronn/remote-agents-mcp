@@ -31,6 +31,40 @@ struct LiveTask {
     cancelled: Arc<AtomicBool>,
 }
 
+/// Cap on the captured stdout and stderr of one task. A chatty runner (a
+/// verbose build, an accidental `yes`) used to grow these buffers for the
+/// whole life of the task. Mirrors the shell executor's output cap.
+const MAX_CAPTURED_OUTPUT: usize = 256 * 1024;
+
+/// Append `bytes` to `buf`, keeping at most `MAX_CAPTURED_OUTPUT`; returns how
+/// many bytes did not fit.
+fn append_capped(buf: &mut Vec<u8>, bytes: &[u8]) -> usize {
+    let room = MAX_CAPTURED_OUTPUT.saturating_sub(buf.len());
+    let take = room.min(bytes.len());
+    buf.extend_from_slice(&bytes[..take]);
+    bytes.len() - take
+}
+
+/// Mark a captured stream that was cut off at `MAX_CAPTURED_OUTPUT`, so the
+/// stored result says so instead of ending mid-line for no visible reason.
+fn note_truncation(mut text: String, dropped: usize) -> String {
+    if dropped > 0 {
+        text.push_str(&format!("\n… [output truncated: {dropped} more bytes not captured]"));
+    }
+    text
+}
+
+/// How long to wait between two partial-result writes for a stdout buffer of
+/// `len` bytes. Each write rewrites the WHOLE buffer, so the old fixed 150 ms
+/// interval made the total work quadratic in the output size — every 150 ms
+/// the full buffer again, for as long as the task ran. The interval grows with
+/// the buffer instead: 150 ms while it is small, up to ~1.4 s near the cap,
+/// and once the cap is reached the buffer stops changing and is never
+/// rewritten again.
+fn partial_flush_interval(len: usize) -> Duration {
+    Duration::from_millis(150).saturating_mul(1 + (len / (32 * 1024)) as u32)
+}
+
 pub struct AutonomousStore {
     config: AutonomousConfig,
     /// Effective availability (explicit override or auto-detected runner on
@@ -162,7 +196,7 @@ impl AutonomousStore {
             .get(id)?
             .with_context(|| format!("no autonomous task '{}'", id))?;
         if matches!(existing.status, TaskStatus::Queued | TaskStatus::Running) {
-            self.finish(
+            self.finish_sync(
                 id,
                 TaskStatus::Failed,
                 existing.result,
@@ -176,7 +210,7 @@ impl AutonomousStore {
 
     /// Write a line of text to the stdin of a currently running task and record
     /// the echoed input in the live result buffer.
-    pub async fn send_input(&self, id: &str, input: &str) -> Result<()> {
+    pub async fn send_input(self: &Arc<Self>, id: &str, input: &str) -> Result<()> {
         let stdin_arc = {
             let guard = self.live.lock().unwrap();
             let entry = guard
@@ -201,7 +235,14 @@ impl AutonomousStore {
 
         // Append the sent line to the live output buffer so observers see it
         // immediately in the stream.
-        if let Ok(Some(cur)) = self.get(id) {
+        let cur = {
+            let (store, id) = (Arc::clone(self), id.to_string());
+            tokio::task::spawn_blocking(move || store.get(&id))
+                .await
+                .ok()
+                .and_then(|r| r.ok().flatten())
+        };
+        if let Some(cur) = cur {
             let mut buf = cur.result.unwrap_or_default();
             if !buf.is_empty() && !buf.ends_with('\n') {
                 buf.push('\n');
@@ -209,7 +250,7 @@ impl AutonomousStore {
             buf.push_str("› ");
             buf.push_str(input.trim_end());
             buf.push('\n');
-            self.update_partial(id, &buf);
+            self.update_partial(id.to_string(), buf).await;
         }
         Ok(())
     }
@@ -217,7 +258,7 @@ impl AutonomousStore {
     // --- internals ---------------------------------------------------------
 
     async fn run_task(
-        &self,
+        self: Arc<Self>,
         id: &str,
         prompt: &str,
         runner_override: Option<Vec<String>>,
@@ -225,11 +266,18 @@ impl AutonomousStore {
     ) {
         let runner = runner_override.as_ref().unwrap_or(&self.config.runner);
         if runner.is_empty() {
-            self.finish(id, TaskStatus::Failed, None, Some("empty runner command".into()), None);
+            self.finish(
+                id.to_string(),
+                TaskStatus::Failed,
+                None,
+                Some("empty runner command".into()),
+                None,
+            )
+            .await;
             return;
         }
 
-        self.mark_running(id);
+        self.mark_running(id.to_string()).await;
 
         let program = &runner[0];
         let mut cmd = Command::new(program);
@@ -272,12 +320,13 @@ impl AutonomousStore {
             Err(e) => {
                 error!("Autonomous task '{}' failed to spawn: {}", id, e);
                 self.finish(
-                    id,
+                    id.to_string(),
                     TaskStatus::Failed,
                     None,
                     Some(format!("failed to run '{}': {}", program, e)),
                     None,
-                );
+                )
+                .await;
                 return;
             }
         };
@@ -295,13 +344,15 @@ impl AutonomousStore {
 
         let mut stdout_pipe = child.stdout.take();
         let mut stderr_pipe = child.stderr.take();
-        let (chunk_tx, mut chunk_rx) = mpsc::unbounded_channel::<(bool, Vec<u8>)>();
+        // Bounded: a slow consumer (a partial-result write in flight) pauses
+        // the pipe readers instead of letting chunks pile up in memory.
+        let (chunk_tx, mut chunk_rx) = mpsc::channel::<(bool, Vec<u8>)>(64);
         if let Some(mut out) = stdout_pipe.take() {
             let tx = chunk_tx.clone();
             tokio::spawn(async move {
                 let mut buf = [0u8; 4096];
                 while let Ok(n) = out.read(&mut buf).await {
-                    if n == 0 || tx.send((false, buf[..n].to_vec())).is_err() {
+                    if n == 0 || tx.send((false, buf[..n].to_vec())).await.is_err() {
                         break;
                     }
                 }
@@ -312,7 +363,7 @@ impl AutonomousStore {
             tokio::spawn(async move {
                 let mut buf = [0u8; 4096];
                 while let Ok(n) = err.read(&mut buf).await {
-                    if n == 0 || tx.send((true, buf[..n].to_vec())).is_err() {
+                    if n == 0 || tx.send((true, buf[..n].to_vec())).await.is_err() {
                         break;
                     }
                 }
@@ -322,6 +373,8 @@ impl AutonomousStore {
 
         let mut stdout_bytes = Vec::<u8>::new();
         let mut stderr_bytes = Vec::<u8>::new();
+        // Bytes that did not fit under `MAX_CAPTURED_OUTPUT` (reported at the end).
+        let (mut stdout_dropped, mut stderr_dropped) = (0usize, 0usize);
         let mut last_flush: Option<Instant> = None;
         let mut dirty = false;
 
@@ -332,18 +385,23 @@ impl AutonomousStore {
                         match maybe_chunk {
                             Some((is_err, bytes)) => {
                                 if is_err {
-                                    stderr_bytes.extend_from_slice(&bytes);
+                                    stderr_dropped += append_capped(&mut stderr_bytes, &bytes);
                                 } else {
-                                    stdout_bytes.extend_from_slice(&bytes);
-                                    dirty = true;
+                                    // Once the cap is reached the buffer stops
+                                    // changing, so there is nothing new to flush.
+                                    let dropped = append_capped(&mut stdout_bytes, &bytes);
+                                    stdout_dropped += dropped;
+                                    if dropped == 0 {
+                                        dirty = true;
+                                    }
                                 }
                                 if dirty
                                     && last_flush
-                                        .map(|t| t.elapsed() >= Duration::from_millis(150))
+                                        .map(|t| t.elapsed() >= partial_flush_interval(stdout_bytes.len()))
                                         .unwrap_or(true)
                                 {
                                     let partial = String::from_utf8_lossy(&stdout_bytes).to_string();
-                                    self.update_partial(id, &partial);
+                                    self.update_partial(id.to_string(), partial).await;
                                     last_flush = Some(Instant::now());
                                     dirty = false;
                                 }
@@ -361,9 +419,9 @@ impl AutonomousStore {
                             }
                         }
                     }
-                    _ = tokio::time::sleep(Duration::from_millis(150)), if dirty => {
+                    _ = tokio::time::sleep(partial_flush_interval(stdout_bytes.len())), if dirty => {
                         let partial = String::from_utf8_lossy(&stdout_bytes).to_string();
-                        self.update_partial(id, &partial);
+                        self.update_partial(id.to_string(), partial).await;
                         last_flush = Some(Instant::now());
                         dirty = false;
                     }
@@ -379,29 +437,37 @@ impl AutonomousStore {
 
         match outcome {
             Ok(Ok(status)) => {
-                let stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
-                let stderr = String::from_utf8_lossy(&stderr_bytes).to_string();
+                let stdout = note_truncation(
+                    String::from_utf8_lossy(&stdout_bytes).to_string(),
+                    stdout_dropped,
+                );
+                let stderr = note_truncation(
+                    String::from_utf8_lossy(&stderr_bytes).to_string(),
+                    stderr_dropped,
+                );
                 let code = status.code();
                 if status.success() {
-                    self.finish(id, TaskStatus::Done, Some(stdout), None, code);
+                    self.finish(id.to_string(), TaskStatus::Done, Some(stdout), None, code).await;
                 } else {
                     let err = if stderr.trim().is_empty() {
                         format!("runner exited with code {:?}", code)
                     } else {
                         stderr
                     };
-                    self.finish(id, TaskStatus::Failed, Some(stdout), Some(err), code);
+                    self.finish(id.to_string(), TaskStatus::Failed, Some(stdout), Some(err), code)
+                        .await;
                 }
             }
             Ok(Err(e)) => {
                 error!("Autonomous task '{}' runner I/O error: {}", id, e);
                 self.finish(
-                    id,
+                    id.to_string(),
                     TaskStatus::Failed,
                     None,
                     Some(format!("runner '{}' I/O error: {}", program, e)),
                     None,
-                );
+                )
+                .await;
             }
             Err(_) => {
                 warn!("Autonomous task '{}' timed out", id);
@@ -409,15 +475,19 @@ impl AutonomousStore {
                 let partial = if stdout_bytes.is_empty() {
                     None
                 } else {
-                    Some(String::from_utf8_lossy(&stdout_bytes).to_string())
+                    Some(note_truncation(
+                        String::from_utf8_lossy(&stdout_bytes).to_string(),
+                        stdout_dropped,
+                    ))
                 };
                 self.finish(
-                    id,
+                    id.to_string(),
                     TaskStatus::Failed,
                     partial,
                     Some(format!("timed out after {}s", self.config.timeout)),
                     None,
-                );
+                )
+                .await;
             }
         }
     }
@@ -445,7 +515,41 @@ impl AutonomousStore {
         Ok(())
     }
 
-    fn mark_running(&self, id: &str) {
+    /// Run a blocking store operation on the blocking pool.
+    ///
+    /// rusqlite is blocking (disk, the database lock) and this store is only
+    /// ever driven from async code: a statement awaited inline used to stall a
+    /// runtime worker thread — for `update_partial` that was every 150 ms per
+    /// running task. `None` only if the blocking task panicked.
+    async fn offload<T: Send + 'static>(
+        self: &Arc<Self>,
+        op: impl FnOnce(&Self) -> T + Send + 'static,
+    ) -> Option<T> {
+        let store = Arc::clone(self);
+        tokio::task::spawn_blocking(move || op(&store)).await.ok()
+    }
+
+    async fn mark_running(self: &Arc<Self>, id: String) {
+        self.offload(move |s| s.mark_running_sync(&id)).await;
+    }
+
+    async fn update_partial(self: &Arc<Self>, id: String, partial: String) {
+        self.offload(move |s| s.update_partial_sync(&id, &partial)).await;
+    }
+
+    async fn finish(
+        self: &Arc<Self>,
+        id: String,
+        status: TaskStatus,
+        result: Option<String>,
+        error: Option<String>,
+        exit_code: Option<i32>,
+    ) {
+        self.offload(move |s| s.finish_sync(&id, status, result, error, exit_code))
+            .await;
+    }
+
+    fn mark_running_sync(&self, id: &str) {
         let conn = self.db.lock().unwrap();
         let _ = conn.execute(
             "UPDATE autonomous_tasks SET status = 'running', started_at = ?2 WHERE id = ?1",
@@ -453,7 +557,7 @@ impl AutonomousStore {
         );
     }
 
-    fn update_partial(&self, id: &str, partial: &str) {
+    fn update_partial_sync(&self, id: &str, partial: &str) {
         let conn = self.db.lock().unwrap();
         let _ = conn.execute(
             "UPDATE autonomous_tasks SET result = ?2 WHERE id = ?1 AND status = 'running'",
@@ -461,7 +565,7 @@ impl AutonomousStore {
         );
     }
 
-    fn finish(
+    fn finish_sync(
         &self,
         id: &str,
         status: TaskStatus,
@@ -884,7 +988,7 @@ mod tests {
         assert_eq!(done.status, TaskStatus::Done);
 
         // Late writer arrives after the row is terminal → no-op.
-        s.finish(
+        s.finish_sync(
             &id,
             TaskStatus::Failed,
             None,
@@ -894,5 +998,41 @@ mod tests {
         let still = s.get(&id).unwrap().unwrap();
         assert_eq!(still.status, TaskStatus::Done);
         assert_eq!(still.error, None);
+    }
+
+    #[test]
+    fn captured_output_is_capped_and_reported() {
+        let mut buf = Vec::new();
+        assert_eq!(append_capped(&mut buf, b"hello"), 0);
+        assert_eq!(append_capped(&mut buf, &vec![b'x'; MAX_CAPTURED_OUTPUT]), 5);
+        assert_eq!(buf.len(), MAX_CAPTURED_OUTPUT, "the buffer never exceeds the cap");
+        // Everything past the cap is dropped and counted…
+        assert_eq!(append_capped(&mut buf, b"more"), 4);
+        assert_eq!(buf.len(), MAX_CAPTURED_OUTPUT);
+        // …and the stored result says so instead of ending silently.
+        let plain = note_truncation("clean".to_string(), 0);
+        assert_eq!(plain, "clean", "no note when nothing was dropped");
+        let cut = note_truncation("partial".to_string(), 9);
+        assert!(cut.starts_with("partial") && cut.contains("truncated") && cut.contains("9 more bytes"));
+    }
+
+    /// The partial-result flush interval grows with the buffer: every write
+    /// rewrites the whole buffer, so a fixed short interval made the total
+    /// work quadratic in the output size.
+    #[test]
+    fn partial_flush_interval_grows_with_the_buffer() {
+        let small = partial_flush_interval(0);
+        let mid = partial_flush_interval(128 * 1024);
+        let near_cap = partial_flush_interval(MAX_CAPTURED_OUTPUT);
+        assert_eq!(small, Duration::from_millis(150));
+        assert!(mid > small && near_cap > mid, "{small:?} < {mid:?} < {near_cap:?}");
+        assert!(near_cap <= Duration::from_secs(3), "still flushes regularly near the cap");
+        // Monotonic, and never shorter than the base interval.
+        let mut prev = Duration::ZERO;
+        for len in [0usize, 1, 32 * 1024 - 1, 32 * 1024, 200_000, MAX_CAPTURED_OUTPUT] {
+            let d = partial_flush_interval(len);
+            assert!(d >= small && d >= prev, "len={len}: {d:?}");
+            prev = d;
+        }
     }
 }

@@ -68,9 +68,16 @@ pub enum Verdict {
 
 #[derive(Default)]
 struct IpWindows {
+    /// ALLOWED connection attempts inside the current window. Never longer
+    /// than the per-IP budget (denied attempts are not recorded here).
     conns: VecDeque<Instant>,
     failures: VecDeque<Instant>,
     banned_until: Option<Instant>,
+    /// While set, the source is in a denial spree: every attempt is denied and
+    /// refreshes it, and it only ends after a full window with NO attempt.
+    /// This is what appending every denied attempt to `conns` used to achieve
+    /// — at the price of a deque that grew with the attempt rate.
+    denied_until: Option<Instant>,
     denials: u64,
 }
 
@@ -139,20 +146,39 @@ impl RateLimiter {
         while w.conns.front().is_some_and(|t| now.saturating_duration_since(*t) > l.conn_window) {
             w.conns.pop_front();
         }
-        w.conns.push_back(now);
-        if w.conns.len() > l.max_conns {
-            let retry_after = w
-                .conns
-                .front()
-                .map(|t| l.conn_window.saturating_sub(now.saturating_duration_since(*t)))
-                .unwrap_or(l.conn_window)
-                .max(Duration::from_millis(1));
+        // A denial spree ends only after a full window with NO attempt (each
+        // denied attempt refreshes it below). Same policy as before — "a client
+        // that keeps hammering stays denied until it pauses for a full window"
+        // — without recording the denied attempts themselves, which let a
+        // hammering client grow `conns` without bound (attempt rate × window)
+        // and made the prune loop above walk all of it under this entry's
+        // write guard.
+        if w.denied_until.is_some_and(|t| now >= t) {
+            w.denied_until = None;
+        }
+        if w.conns.len() >= l.max_conns || w.denied_until.is_some() {
+            // When could an attempt be allowed again? Once the window holds
+            // fewer than `max_conns` allowed attempts AND the spree is over.
+            let until_budget = if w.conns.len() >= l.max_conns {
+                w.conns
+                    .get(w.conns.len() - l.max_conns)
+                    .map(|t| l.conn_window.saturating_sub(now.saturating_duration_since(*t)))
+                    .unwrap_or(Duration::ZERO)
+            } else {
+                Duration::ZERO
+            };
+            let until_spree = w
+                .denied_until
+                .map(|t| t.saturating_duration_since(now))
+                .unwrap_or(Duration::ZERO);
             w.denials += 1;
+            w.denied_until = Some(now + l.conn_window);
             return Verdict::Deny {
-                retry_after,
+                retry_after: until_budget.max(until_spree).max(Duration::from_millis(1)),
                 nth: w.denials,
             };
         }
+        w.conns.push_back(now);
         w.denials = 0; // recovered: a later denial is a fresh sequence
         Verdict::Allow
     }
@@ -406,5 +432,33 @@ mod tests {
         }
         l.record_failure(ip(7)); // no-op when disabled
         assert_eq!(l.gate_connection(ip(7)), Verdict::Allow);
+    }
+
+    /// …and that policy must not cost memory: every denied attempt used to be
+    /// appended to the per-IP deque, so a hammering client grew it with the
+    /// attempt rate (× the window) and the prune loop walked all of it.
+    #[test]
+    fn hammering_keeps_the_window_bounded() {
+        let l = RateLimiter::new(Limits {
+            max_conns: 3,
+            conn_window: Duration::from_secs(60),
+            max_failures: 0,
+            ..Default::default()
+        });
+        for _ in 0..3 {
+            assert_eq!(l.gate_connection(ip(3)), Verdict::Allow);
+        }
+        for _ in 0..100_000 {
+            assert!(matches!(l.gate_connection(ip(3)), Verdict::Deny { .. }));
+        }
+        {
+            let w = l.entries.get(&ip(3)).expect("still tracked");
+            assert!(
+                w.conns.len() <= 3,
+                "the deque never exceeds the budget, got {}",
+                w.conns.len()
+            );
+            assert!(w.denied_until.is_some(), "still in a denial spree");
+        }
     }
 }
