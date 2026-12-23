@@ -17,6 +17,8 @@ use remote_agents_shared::{Command, CommandResult, Target, TransferState};
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // ring, not aws-lc-rs — see quic.rs::provider for the rationale.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let a: Vec<String> = std::env::args().collect();
     if a.len() < 8 {

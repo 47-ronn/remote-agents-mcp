@@ -21,6 +21,11 @@ use std::time::Duration;
 static CRYPTO_INIT: Once = Once::new();
 fn ensure_crypto_provider() {
     CRYPTO_INIT.call_once(|| {
+        // ring, not aws-lc-rs: no C toolchain demands on musl/Windows release
+        // builds. Post-quant handshake readiness is moot here — payloads are
+        // E2E-encrypted under the room key anyway (see quic.rs::provider for
+        // the full rationale).
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
 }

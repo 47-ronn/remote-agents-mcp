@@ -40,12 +40,26 @@ pub enum QuicError {
     FrameTooLarge(usize),
 }
 
+/// The crypto provider for the QUIC lane: *ring*.
+///
+/// `rustls::crypto::ring::default_provider` is deprecated ("no support for
+/// post-quantum algorithms") — a trade-off accepted deliberately: this QUIC
+/// lane rides an already-hole-punched socket, the peer is authenticated by
+/// the hole-punch nonce, and every frame is E2E-encrypted under our own key
+/// (see [`AcceptAny`]), so handshake PQ-readiness adds nothing we rely on —
+/// while ring keeps the musl/Windows release builds free of aws-lc-rs's C
+/// toolchain demands.
+fn provider() -> rustls::crypto::CryptoProvider {
+    #[allow(deprecated)]
+    rustls::crypto::ring::default_provider()
+}
+
 /// Install the ring crypto provider once (idempotent; ignores "already set").
 fn ensure_provider() {
     use std::sync::Once;
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = provider().install_default();
     });
 }
 
@@ -83,9 +97,7 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAny {
         Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
     }
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
+        provider().signature_verification_algorithms.supported_schemes()
     }
 }
 
@@ -119,7 +131,9 @@ fn server_config() -> Result<ServerConfig, QuicError> {
     let cert_der = cert.cert.der().clone();
     let key_der =
         rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
-    let mut crypto = rustls::ServerConfig::builder()
+    let mut crypto = rustls::ServerConfig::builder_with_provider(Arc::new(provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| QuicError::Config(e.to_string()))?
         .with_no_client_auth()
         .with_single_cert(vec![cert_der], key_der.into())
         .map_err(|e| QuicError::Config(e.to_string()))?;
@@ -133,7 +147,9 @@ fn server_config() -> Result<ServerConfig, QuicError> {
 
 fn client_config() -> Result<ClientConfig, QuicError> {
     ensure_provider();
-    let mut crypto = rustls::ClientConfig::builder()
+    let mut crypto = rustls::ClientConfig::builder_with_provider(Arc::new(provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| QuicError::Config(e.to_string()))?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(AcceptAny))
         .with_no_client_auth();
