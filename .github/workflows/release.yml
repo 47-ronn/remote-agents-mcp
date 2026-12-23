@@ -20,8 +20,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: macos-latest,   target: x86_64-apple-darwin }
-          - { os: macos-latest,   target: aarch64-apple-darwin }
+          # macOS targets are built by the `build-macos` job below.
           # Static musl build → no glibc dependency, runs on any Linux distro.
           - { os: ubuntu-latest,  target: x86_64-unknown-linux-musl }
           # ARM64 Linux (Graviton, Raspberry Pi, …) built natively on an arm
@@ -93,11 +92,61 @@ jobs:
             remote-agent-${{ matrix.target }}*
 
   # ---------------------------------------------------------------------------
+  # macOS: BOTH targets in ONE job. GitHub's arm64 runners are capacity
+  # constrained ("jobs targeting macOS arm64 runners may experience longer
+  # queue times"), and a job that no runner acquires within 15 minutes is
+  # cancelled — v0.1.55 lost its x86_64 build that way twice, each time after
+  # every other platform had already succeeded. One acquisition builds both:
+  # aarch64 natively, x86_64 by cross-compiling (the Apple SDK is universal).
+  # ---------------------------------------------------------------------------
+  build-macos:
+    name: build macos (aarch64 + x86_64)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Set crate version from tag
+        run: |
+          ver="${GITHUB_REF_NAME#v}"
+          # Stamp the workspace version so the binary reports the release version
+          # (remote-agent --version / AgentInfo.version), not the in-repo 0.1.0.
+          sed -i -E "0,/^version = \".*\"/s//version = \"$ver\"/" Cargo.toml
+
+      # Same packaging as the matrix job's "Package (unix)" step, per target.
+      - name: Build + package both targets
+        run: |
+          set -euo pipefail
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --target "$target" -p remote-agent -p remote-agents-relay
+            dist="remote-agents-$target"
+            mkdir -p "$dist"
+            cp "target/$target/release/remote-agent" "$dist/"
+            cp "target/$target/release/remote-agents-relay" "$dist/"
+            tar -czf "$dist.tar.gz" "$dist"
+            # Raw single binary for the npm installer (downloaded at `npm install`),
+            # with a SHA-256 sidecar the installer verifies against.
+            cp "target/$target/release/remote-agent" "remote-agent-$target"
+            shasum -a 256 "remote-agent-$target" > "remote-agent-$target.sha256"
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos
+          path: |
+            remote-agents-*.tar.gz
+            remote-agent-aarch64-apple-darwin*
+            remote-agent-x86_64-apple-darwin*
+
+  # ---------------------------------------------------------------------------
   # Attach all platform archives to the GitHub release.
   # ---------------------------------------------------------------------------
   release:
     name: release
-    needs: build
+    needs: [build, build-macos]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/')
     steps:
