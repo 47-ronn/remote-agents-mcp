@@ -44,6 +44,8 @@ prost-build = "0.13"
 [features]
 default = []
 udp = ["tokio", "quinn", "rustls", "rcgen"]
+# Test-only hooks (e.g. `UdpChannel::force_connected_to`) for dependents' tests.
+test-util = []
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

@@ -348,7 +348,17 @@ impl AutonomousStore {
                                     dirty = false;
                                 }
                             }
-                            None => break child.wait().await,
+                            None => {
+                                // Reaped. Drop the live entry in this SAME
+                                // poll (no await in between), so the invariant
+                                // "entry present ⇒ pid not yet reaped" holds
+                                // for `cancel()`: it kills by the stored pid,
+                                // and a pid signalled after its reap may
+                                // already belong to a recycled process.
+                                let status = child.wait().await;
+                                self.live.lock().unwrap().remove(id);
+                                break status;
+                            }
                         }
                     }
                     _ = tokio::time::sleep(Duration::from_millis(150)), if dirty => {

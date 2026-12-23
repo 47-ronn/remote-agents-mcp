@@ -1570,8 +1570,23 @@ async fn handle_message(bytes: &[u8], shared: &HandlerShared) -> Result<()> {
         }
 
         ServerMessage::AgentLeft { agent_id } => {
+            // The relay announces a peer as left only once its LAST connection
+            // is gone, so every UDP channel keyed by one of its (now dead)
+            // session ids is unreachable: drop it, or its socket and parked
+            // ARQ/QUIC tasks persist for the life of the process.
             let mut list = shared.agents.write().await;
+            let stale_sessions: Vec<String> = list
+                .iter()
+                .filter(|a| a.id == agent_id)
+                .filter_map(|a| a.session_id.clone())
+                .collect();
             list.retain(|a| a.id != agent_id);
+            drop(list);
+            for session in stale_sessions {
+                if let Err(e) = shared.udp_transport.close_channel(&session).await {
+                    debug!("UDP channel to departed peer {}: {}", session, e);
+                }
+            }
             info!("Agent left: {}", agent_id);
         }
 
@@ -1673,38 +1688,52 @@ async fn handle_message(bytes: &[u8], shared: &HandlerShared) -> Result<()> {
                 return Ok(());
             }
 
-            let reply = match Command::decrypt(&payload, &shared.cipher) {
-                Ok(cmd) => {
-                    let is_set_mode = matches!(cmd, Command::SetMode { .. });
-                    match crate::executor::execute(&cmd, state).await {
-                        Ok(result) => {
-                            // After a successful SetMode, notify the relay of our new info
-                            if is_set_mode {
-                                let updated_info = crate::connection::build_agent_info(
-                                    &state.config,
-                                    state.mode().await,
-                                );
-                                let _ = shared.tx.send(ClientMessage::UpdateAgent {
-                                    agent_info: Box::new(updated_info),
-                                }).await;
-                            }
-                            encrypt_result(&shared.cipher, request_id, result)
-                        }
-                        Err(e) => ClientMessage::CommandError {
-                            request_id,
-                            error: e.to_string(),
-                        },
-                    }
-                }
+            // Decrypt here (cheap, and a bad envelope gets an immediate reply)…
+            let command = match Command::decrypt(&payload, &shared.cipher) {
+                Ok(cmd) => cmd,
                 Err(e) => {
                     warn!("Failed to decrypt incoming command {}: {}", request_id, e);
-                    ClientMessage::CommandError {
-                        request_id,
-                        error: "payload decryption failed (key mismatch?)".to_string(),
-                    }
+                    let _ = shared.tx
+                        .send(ClientMessage::CommandError {
+                            request_id,
+                            error: "payload decryption failed (key mismatch?)".to_string(),
+                        })
+                        .await;
+                    return Ok(());
                 }
             };
-            let _ = shared.tx.send(reply).await;
+            // …and run it OFF this read loop: `execute` can take the whole
+            // command timeout (minutes for a long exec or an AI dispatch),
+            // and this loop is the one that must deliver the replies that
+            // resolve pending collectors and transfer-slice acks, plus the
+            // relay pings — an inline run wedges all of them (unanswered
+            // pings get the connection reaped at ~90 s). Same shape as the
+            // transfer arm above and the agent-side loop (connection.rs).
+            let is_set_mode = matches!(command, Command::SetMode { .. });
+            let shared = shared.clone();
+            let state = state.clone();
+            tokio::spawn(async move {
+                let reply = match crate::executor::execute(&command, &state).await {
+                    Ok(result) => {
+                        // After a successful SetMode, notify the relay of our new info
+                        if is_set_mode {
+                            let updated_info = crate::connection::build_agent_info(
+                                &state.config,
+                                state.mode().await,
+                            );
+                            let _ = shared.tx.send(ClientMessage::UpdateAgent {
+                                agent_info: Box::new(updated_info),
+                            }).await;
+                        }
+                        encrypt_result(&shared.cipher, request_id, result)
+                    }
+                    Err(e) => ClientMessage::CommandError {
+                        request_id,
+                        error: e.to_string(),
+                    },
+                };
+                let _ = shared.tx.send(reply).await;
+            });
         }
 
         ServerMessage::Pong => {
@@ -2095,7 +2124,13 @@ mod tests {
         let (shared, mut rx, cipher) = shared_with_executor();
         handle_message(&command_msg(&cipher, "r1"), &shared).await.unwrap();
 
-        match rx.try_recv().expect("a result should be queued") {
+        // The command runs in its own task, so the reply is queued shortly
+        // AFTER `handle_message` returns (not synchronously inside it).
+        let msg = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("the reply should be queued")
+            .expect("channel open");
+        match msg {
             ClientMessage::CommandResult { request_id, result } => {
                 assert_eq!(request_id, "r1");
                 let decrypted = CommandResult::decrypt(&result, &cipher).unwrap();
@@ -2103,6 +2138,49 @@ mod tests {
             }
             other => panic!("expected CommandResult, got {other:?}"),
         }
+    }
+
+    /// The read loop must not wait for a command to finish. `handle_message`
+    /// runs inline in the WebSocket read loop, which also has to deliver the
+    /// replies that resolve pending collectors and transfer-slice acks, and
+    /// answer the relay's pings (unanswered → the connection is reaped at
+    /// ~90 s). A long `exec` awaited here wedged all of that.
+    #[tokio::test]
+    async fn a_slow_command_does_not_block_the_read_loop() {
+        let (shared, mut rx, cipher) = shared_with_executor();
+        // Read-only (the default Plan mode admits `tail`) and bounded by its
+        // own timeout: `tail -f` on /dev/null never returns on its own.
+        let payload = Command::Exec {
+            command: "tail -f /dev/null".into(),
+            timeout_ms: Some(1500),
+            cwd: None,
+        }
+        .encrypt(&cipher)
+        .unwrap();
+        let msg = ServerMessage::Command {
+            request_id: "slow".into(),
+            from_session: "peer".into(),
+            payload,
+        }
+        .to_proto_bytes()
+        .unwrap();
+
+        let started = std::time::Instant::now();
+        handle_message(&msg, &shared).await.unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "handle_message returned only once the command finished ({:?})",
+            started.elapsed()
+        );
+        // …and the reply still arrives when the command is done.
+        let reply = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("the slow command's reply should arrive")
+            .expect("channel open");
+        assert!(
+            matches!(reply, ClientMessage::CommandResult { ref request_id, .. } if request_id == "slow"),
+            "expected the slow command's result, got {reply:?}"
+        );
     }
 
     #[tokio::test]

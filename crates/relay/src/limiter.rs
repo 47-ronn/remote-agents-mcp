@@ -177,9 +177,20 @@ impl RateLimiter {
             w.failures.pop_front();
         }
         w.failures.push_back(now);
-        if w.failures.len() > l.max_failures {
+        let banned = if w.failures.len() > l.max_failures {
             w.banned_until = Some(now + l.ban_duration);
             w.failures.clear();
+            true
+        } else {
+            false
+        };
+        // Release the entry's write guard BEFORE logging: the subscriber writes
+        // synchronously to stdout, and on a full pipe that write blocks — held
+        // under a limiter shard's write guard it would stall every other
+        // limiter operation (`sweep` takes ALL shards) precisely under the
+        // flood that produces the line.
+        drop(w);
+        if banned {
             // Loud on purpose: a tripped ban is an attack signal the operator
             // must see. No IP in the message — logs never carry client
             // addresses (see `actor_tag`); correlation uses the limiter's own
@@ -188,7 +199,7 @@ impl RateLimiter {
                 "auth-failure threshold exceeded: banning this source for {:?} \
                  ({} failures within {:?})",
                 l.ban_duration,
-                w.failures.len() + l.max_failures + 1,
+                l.max_failures + 1,
                 l.failure_window
             );
         }

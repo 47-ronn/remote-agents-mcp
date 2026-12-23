@@ -115,7 +115,10 @@ impl UdpTransport {
         // left alone — clobbering it would race its own handshake. (Callers
         // that re-offer on roster refresh guard with `has_channel`, so this
         // mainly serves explicit dials from transfer starts.)
-        if let Some(ch) = self.channels.read().await.get(&agent_session) {
+        // (Clone the entry out: the map's read guard must not be held across
+        // the `is_ready`/`state` awaits below.)
+        let existing = self.channels.read().await.get(&agent_session).cloned();
+        if let Some(ch) = existing {
             if ch.is_ready().await {
                 return Ok(ch.channel_id.clone());
             }
@@ -126,8 +129,20 @@ impl UdpTransport {
             ) {
                 return Ok(ch.channel_id.clone());
             }
+            // Dead: take out exactly the channel we judged dead (a concurrent
+            // dial may have swapped in a live one meanwhile), and shut it
+            // down so its parked loops and socket don't outlive the entry.
+            let dead = {
+                let mut channels = self.channels.write().await;
+                match channels.get(&agent_session) {
+                    Some(cur) if Arc::ptr_eq(cur, &ch) => channels.remove(&agent_session),
+                    _ => None,
+                }
+            };
+            if let Some(dead) = dead {
+                let _ = dead.shutdown().await;
+            }
         }
-        self.channels.write().await.remove(&agent_session);
 
         let channel_id = uuid::Uuid::new_v4().to_string();
 
@@ -255,10 +270,16 @@ impl UdpTransport {
 
         let channel = Arc::new(channel);
 
-        // Store channel
-        {
+        // Store channel. A simultaneous cross-offer (both sides dialled at
+        // once) lands here with an entry already present: take the previous
+        // one out AND shut it down, so its parked loops and socket don't
+        // outlive the clobber.
+        let previous = {
             let mut channels = self.channels.write().await;
-            channels.insert(offer.from_session.clone(), channel.clone());
+            channels.insert(offer.from_session.clone(), channel.clone())
+        };
+        if let Some(previous) = previous {
+            let _ = previous.shutdown().await;
         }
 
         // Send answer
@@ -286,9 +307,14 @@ impl UdpTransport {
             return Ok(());
         }
 
-        let channels = self.channels.read().await;
-        let channel = channels
+        // Clone the channel out — the map's read guard must not be held
+        // across the awaits below.
+        let channel = self
+            .channels
+            .read()
+            .await
             .get(&answer.from_session)
+            .cloned()
             .ok_or_else(|| anyhow::anyhow!("No channel for agent {}", answer.from_session))?;
 
         channel
@@ -307,11 +333,11 @@ impl UdpTransport {
 
     /// Check if we have an active UDP channel to an agent.
     pub async fn has_udp_channel(&self, agent_session: &str) -> bool {
-        let channels = self.channels.read().await;
-        if let Some(channel) = channels.get(agent_session) {
-            channel.is_ready().await
-        } else {
-            false
+        // Clone the channel out: the map's read guard must not be held across
+        // the `is_ready` await.
+        match self.channels.read().await.get(agent_session).cloned() {
+            Some(channel) => channel.is_ready().await,
+            None => false,
         }
     }
 
@@ -319,8 +345,7 @@ impl UdpTransport {
     /// `Some(Quic)`/`Some(Arq)` when a ready direct channel exists (recorded
     /// in `TransferStatus::via`), `None` when it would ride the relay.
     pub async fn channel_via(&self, agent_session: &str) -> Option<TransferVia> {
-        let channels = self.channels.read().await;
-        let ch = channels.get(agent_session)?;
+        let ch = self.channels.read().await.get(agent_session).cloned()?;
         if !ch.is_ready().await {
             return None;
         }
@@ -337,42 +362,53 @@ impl UdpTransport {
     /// Send data to an agent via UDP (if available).
     /// Returns true if sent via UDP, false if should use WS fallback.
     pub async fn send_via_udp(&self, agent_session: &str, data: &[u8]) -> Result<bool> {
-        let channels = self.channels.read().await;
-        if let Some(channel) = channels.get(agent_session) {
-            if channel.is_ready().await {
+        // Clone the channel out and DROP the map's read guard before the
+        // flow-controlled send: it legitimately takes as long as the path needs
+        // (seconds per slice on a slow link), and holding the guard that long
+        // starves every writer (offer/close) — and while a writer is queued,
+        // tokio's write-preferring RwLock parks new readers too, so two
+        // transfers to different agents would head-of-line block each other.
+        let channel = self.channels.read().await.get(agent_session).cloned();
+        match channel {
+            Some(channel) if channel.is_ready().await => {
                 channel.send_reliable(data).await?;
-                return Ok(true);
+                Ok(true)
             }
+            _ => Ok(false),
         }
-        Ok(false)
     }
 
     /// Send unreliable data via UDP.
     pub async fn send_unreliable(&self, agent_session: &str, data: &[u8]) -> Result<bool> {
-        let channels = self.channels.read().await;
-        if let Some(channel) = channels.get(agent_session) {
-            if channel.is_ready().await {
+        // Same clone-out rule as `send_via_udp`.
+        let channel = self.channels.read().await.get(agent_session).cloned();
+        match channel {
+            Some(channel) if channel.is_ready().await => {
                 channel.send_unreliable(data).await?;
-                return Ok(true);
+                Ok(true)
             }
+            _ => Ok(false),
         }
-        Ok(false)
     }
 
-    /// Close a specific channel.
+    /// Close a specific channel and stop the tasks parked on it.
     pub async fn close_channel(&self, agent_session: &str) -> Result<()> {
-        let mut channels = self.channels.write().await;
-        if let Some(channel) = channels.remove(agent_session) {
-            channel.close().await?;
+        let channel = self.channels.write().await.remove(agent_session);
+        if let Some(channel) = channel {
+            channel.shutdown().await?;
         }
         Ok(())
     }
 
-    /// Close all UDP channels.
+    /// Close all UDP channels and stop every task parked on them.
     pub async fn close_all(&self) -> Result<()> {
-        let channels = self.channels.read().await;
-        for channel in channels.values() {
-            let _ = channel.close().await;
+        // Drain the map under a short write guard; shut the channels down
+        // outside it (each `shutdown` awaits).
+        let channels = std::mem::take(&mut *self.channels.write().await);
+        for (agent, channel) in channels {
+            if let Err(e) = channel.shutdown().await {
+                debug!("UDP channel to {} shutdown: {}", agent, e);
+            }
         }
         Ok(())
     }
@@ -530,6 +566,54 @@ mod tests {
         // No channel → send returns false so the caller uses the WS fallback.
         assert!(!transport.send_via_udp("nobody", b"data").await.unwrap());
         assert!(!transport.send_unreliable("nobody", b"data").await.unwrap());
+    }
+
+    /// `send_via_udp` must not hold the channel map's read guard through the
+    /// flow-controlled send: with the old code a send parked on a full cwnd
+    /// window pinned the map, so a concurrent `close_channel` (a write lock)
+    /// never returned — and, tokio's RwLock being write-preferring, neither
+    /// did any later reader.
+    #[tokio::test]
+    async fn a_parked_send_does_not_pin_the_channel_map() {
+        let (transport, _rx) = transport();
+        let transport = Arc::new(transport);
+        let (channel, _recv) = UdpChannel::new(
+            "c-parked".into(),
+            transport.cipher.clone(),
+            UdpConfig::default(),
+        )
+        .await
+        .unwrap();
+        // A "peer" that never ACKs: a closed loopback port.
+        channel
+            .force_connected_to("127.0.0.1:9".parse().unwrap())
+            .await;
+        transport
+            .channels
+            .write()
+            .await
+            .insert("agent".into(), Arc::new(channel));
+
+        // Fill the flow-control window (32 unacked packets) and keep pushing:
+        // everything past the window parks in the cwnd wait.
+        let senders: Vec<_> = (0u8..64)
+            .map(|i| {
+                let transport = transport.clone();
+                tokio::spawn(async move { transport.send_via_udp("agent", &[i]).await })
+            })
+            .collect();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+        // The map must stay writable while those sends are parked.
+        tokio::time::timeout(std::time::Duration::from_secs(2), transport.close_channel("agent"))
+            .await
+            .expect("close_channel must not block behind a parked send")
+            .unwrap();
+        assert!(!transport.has_channel("agent").await);
+
+        for s in senders {
+            s.abort();
+        }
     }
 
     #[tokio::test]

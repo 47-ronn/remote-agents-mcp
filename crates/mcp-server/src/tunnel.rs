@@ -113,17 +113,12 @@ impl TunnelStore {
 /// SIGKILL a child (and, on unix, its whole process group, since cloudflared can
 /// spawn helper children) and reap it, so nothing lingers as a zombie/orphan.
 fn kill_reap(child: &mut Child) {
-    #[cfg(unix)]
-    {
-        // The child leads its own group (`process_group(0)` at spawn), so its
-        // pid == pgid; `kill -<pid>` signals the whole group.
-        let pgid = child.id();
-        let _ = Command::new("kill")
-            .arg("-KILL")
-            .arg(format!("-{pgid}"))
-            .stderr(Stdio::null())
-            .status();
-    }
+    // The child leads its own group (`process_group(0)` at spawn), so its
+    // pid == pgid. Same primitive every other runner uses (`libc::kill`
+    // directly): forking a `kill` binary depended on it being on PATH — not
+    // a given on minimal/musl images — and widened the window in which the
+    // pid could be recycled before the signal landed.
+    crate::executor::shell::kill_process_group(Some(child.id()));
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -307,6 +302,28 @@ fn asset_for(os: &str, arch: &str) -> Option<&'static str> {
     }
 }
 
+/// Per-process staging path for a download aimed at `dest`. Same directory,
+/// so the final `rename` onto `dest` is atomic (no cross-device copy).
+fn staging_path(dest: &Path) -> PathBuf {
+    let name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "cloudflared".to_string());
+    dest.with_file_name(format!(".{name}.{}.part", std::process::id()))
+}
+
+/// Move a fully-downloaded staging file onto `dest`. On unix this is an
+/// atomic replace: a concurrent reader of `dest` sees either the previous
+/// binary or the complete new one, never a partial download.
+fn publish(tmp: &Path, dest: &Path) -> Result<()> {
+    // Windows cannot rename over an existing file.
+    #[cfg(windows)]
+    if dest.exists() {
+        let _ = std::fs::remove_file(dest);
+    }
+    std::fs::rename(tmp, dest).context("publish downloaded cloudflared")
+}
+
 fn download_cloudflared(dest: &Path) -> Result<()> {
     let asset = cloudflared_asset().context("no cloudflared build for this OS/arch")?;
     let url = format!(
@@ -315,23 +332,45 @@ fn download_cloudflared(dest: &Path) -> Result<()> {
     let dir = dest.parent().context("cache path has no parent")?;
     std::fs::create_dir_all(dir).context("create cloudflared cache dir")?;
 
-    if asset.ends_with(".tgz") {
-        // macOS ships a tarball containing the `cloudflared` binary.
-        let tgz = dir.join("cloudflared.tgz");
-        fetch(&url, &tgz)?;
-        let status = Command::new("tar")
-            .args(["xzf", &tgz.to_string_lossy(), "-C", &dir.to_string_lossy()])
-            .status()
-            .context("run tar")?;
+    // Download into a per-process staging path, then publish with an atomic
+    // rename. Writing straight to `dest` meant two concurrent tunnel starts
+    // (or two agent processes on one box) interleaved their downloads into
+    // the same file, and a download killed mid-way left a truncated binary
+    // that the `cache.is_file()` check happily accepted.
+    let staged = staging_path(dest);
+    let staged_result = if asset.ends_with(".tgz") {
+        // macOS ships a tarball containing the `cloudflared` binary. Extract
+        // into a private directory — `tar` writes the member out in place.
+        let tgz = dir.join(format!("cloudflared.{}.tgz", std::process::id()));
+        let work = dir.join(format!(".cloudflared-extract-{}", std::process::id()));
+        let r = fetch(&url, &tgz).and_then(|()| {
+            std::fs::create_dir_all(&work).context("create cloudflared extract dir")?;
+            let status = Command::new("tar")
+                .args(["xzf", &tgz.to_string_lossy(), "-C", &work.to_string_lossy()])
+                .status()
+                .context("run tar")?;
+            if !status.success() {
+                bail!("failed to extract cloudflared tarball");
+            }
+            std::fs::rename(work.join("cloudflared"), &staged)
+                .context("stage extracted cloudflared")?;
+            Ok(())
+        });
         let _ = std::fs::remove_file(&tgz);
-        if !status.success() {
-            bail!("failed to extract cloudflared tarball");
-        }
+        let _ = std::fs::remove_dir_all(&work);
+        r
     } else {
-        fetch(&url, dest)?;
+        fetch(&url, &staged)
+    };
+    let staged_result = staged_result.and_then(|()| make_executable(&staged));
+    match staged_result {
+        Ok(()) => publish(&staged, dest),
+        Err(e) => {
+            // Never leave a partial staging file behind.
+            let _ = std::fs::remove_file(&staged);
+            Err(e)
+        }
     }
-    make_executable(dest)?;
-    Ok(())
 }
 
 /// Download `url` to `dest` using whatever HTTP client is available (curl, then
@@ -648,6 +687,31 @@ mod tests {
         );
 
         // Clean up.
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// A download is staged BESIDE the cache file and published with an atomic
+    /// rename, so the cache path never holds a partial binary and two
+    /// concurrent downloads cannot interleave into the same file.
+    #[test]
+    fn staged_download_publishes_atomically() {
+        let tmp = std::env::temp_dir().join(format!("ra-publish-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let dest = tmp.join("cloudflared");
+        std::fs::write(&dest, "old").unwrap();
+
+        let staged = staging_path(&dest);
+        // Same directory as the destination (rename cannot cross devices)…
+        assert_eq!(staged.parent(), dest.parent());
+        // …but a different, per-process name.
+        assert_ne!(staged, dest);
+        assert_ne!(staged.file_name(), dest.file_name());
+
+        std::fs::write(&staged, "new-complete-binary").unwrap();
+        publish(&staged, &dest).unwrap();
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "new-complete-binary");
+        assert!(!staged.exists(), "the staging file is consumed by the publish");
+
         std::fs::remove_dir_all(&tmp).ok();
     }
 }

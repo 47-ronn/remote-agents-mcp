@@ -65,5 +65,7 @@ windows-sys = { version = "0.59", features = ["Win32_Storage_FileSystem"] }
 tempfile = "3.10"
 # End-to-end transfer test: run the real relay in-process + two agent loops.
 remote-agents-relay = { path = "../relay" }
+# Test-only hooks (e.g. `UdpChannel::force_connected_to`) for transport tests.
+remote-agents-shared = { workspace = true, features = ["test-util"] }
 axum = "0.7"
 

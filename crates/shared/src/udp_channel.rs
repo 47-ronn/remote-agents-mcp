@@ -923,19 +923,24 @@ mod channel_impl {
                 };
 
                 let rto = self.current_rto().await;
-                let mut had_loss = false;
-                {
+                // Decide under the lock, send after it: `send_to` can wait for
+                // socket writability, and holding `pending` through that wait
+                // freezes the ACK handler and the sender's window check — both
+                // need the same map.
+                let (to_send, had_loss) = {
                     let mut pending = self.pending.lock().await;
+                    let mut to_send = Vec::new();
                     let mut to_remove = Vec::new();
+                    let mut had_loss = false;
                     for (seq, pkt) in pending.iter_mut() {
                         if pkt.sent_at.elapsed() > rto {
                             if pkt.retries >= self.config.max_retransmissions {
                                 to_remove.push(*seq);
                             } else {
-                                let _ = self.socket.send_to(&pkt.data, peer).await;
                                 pkt.retries += 1;
                                 pkt.sent_at = Instant::now();
                                 pkt.fast_rtx = false;
+                                to_send.push(pkt.data.clone());
                                 had_loss = true;
                             }
                         }
@@ -943,6 +948,10 @@ mod channel_impl {
                     for seq in to_remove {
                         pending.remove(&seq);
                     }
+                    (to_send, had_loss)
+                };
+                for data in &to_send {
+                    let _ = self.socket.send_to(data, peer).await;
                 }
                 if had_loss {
                     // Timeout is a strong congestion signal: back off (once/tick).
@@ -972,12 +981,53 @@ mod channel_impl {
         }
 
         /// Test-only: force the channel straight to `Connected` with `peer`,
-        /// bypassing the hole-punching handshake. Lets unit tests exercise the
-        /// data path over loopback without real NAT traversal.
-        #[cfg(test)]
+        /// bypassing the hole-punching handshake. Lets unit tests (here and in
+        /// dependents via the `test-util` feature) exercise the data path over
+        /// loopback without real NAT traversal.
+        #[cfg(any(test, feature = "test-util"))]
         pub async fn force_connected_to(&self, peer: SocketAddr) {
             *self.peer_endpoint.write().await = Some(peer);
             *self.state.write().await = ChannelState::Connected;
+        }
+
+        /// Tear the channel down and wake every task parked on it.
+        ///
+        /// [`close`](Self::close) only tells the PEER to stop. This side's
+        /// `recv_loop` would otherwise stay parked in `recv_from` forever —
+        /// nothing ever sends to a dead channel again — pinning its socket,
+        /// its task and the `Arc<UdpChannel>` itself (so removing the channel
+        /// from a transport's map freed nothing). Call this instead of `close`
+        /// whenever a channel is being discarded.
+        ///
+        /// 1. `close()` — mark `Closed` (every loop exits at its next state
+        ///    check) and tell the peer;
+        /// 2. wake our own reader with a self-addressed datagram (the socket
+        ///    is bound on `0.0.0.0`, so loopback reaches it);
+        /// 3. drop the QUIC connection and its lane senders: quinn closes the
+        ///    connection, the stream reader/writer error out, and the endpoint
+        ///    (with the dup'd socket) is released.
+        pub async fn shutdown(&self) -> Result<(), UdpChannelError> {
+            self.close().await?;
+
+            let header = UdpPacketHeader {
+                packet_type: UdpPacketType::Close,
+                sequence: 0,
+                payload_len: 0,
+            };
+            let mut buf = [0u8; UDP_HEADER_SIZE];
+            header.write(&mut buf);
+            if let Ok(local) = self.socket.local_addr() {
+                let wake = std::net::SocketAddr::new(
+                    std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                    local.port(),
+                );
+                let _ = self.socket.send_to(&buf, wake).await;
+            }
+
+            *self.quic_conn.lock().await = None;
+            *self.quic_ctl.lock().await = None;
+            *self.quic_bulk.lock().await = None;
+            Ok(())
         }
     }
 
@@ -1077,6 +1127,44 @@ mod channel_impl {
                 .expect("delivery timed out")
                 .expect("channel closed");
             assert_eq!(got, b"hello world");
+        }
+
+        /// A channel being discarded must not leave its loops parked forever:
+        /// `recv_loop` blocks in `recv_from` until something arrives, and a
+        /// dead channel never receives anything again — so that task (holding
+        /// the socket AND the `Arc<UdpChannel>`) outlived every map removal.
+        #[tokio::test]
+        async fn shutdown_wakes_the_parked_loops() {
+            let cipher = Cipher::from_passphrase("udp-test-key");
+            let (a, _a_rx) = UdpChannel::new("ch".into(), cipher, UdpConfig::default())
+                .await
+                .unwrap();
+            let a = Arc::new(a);
+            // A "peer" that never answers anything.
+            a.force_connected_to("127.0.0.1:9".parse().unwrap()).await;
+
+            let reader = {
+                let a = a.clone();
+                tokio::spawn(async move { a.recv_loop().await })
+            };
+            let retrans = {
+                let a = a.clone();
+                tokio::spawn(async move { a.retransmit_loop().await })
+            };
+            // Let the reader run its first state check and park in recv_from.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(!reader.is_finished(), "reader must be parked, not exited");
+
+            a.shutdown().await.unwrap();
+
+            for (name, handle) in [("reader", reader), ("retransmit", retrans)] {
+                tokio::time::timeout(Duration::from_secs(2), handle)
+                    .await
+                    .unwrap_or_else(|_| panic!("{name} loop must exit after shutdown"))
+                    .expect("loop task must not panic")
+                    .expect("loop must end cleanly");
+            }
+            assert!(matches!(a.state().await, ChannelState::Closed));
         }
 
         #[tokio::test]

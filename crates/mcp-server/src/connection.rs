@@ -380,148 +380,162 @@ async fn connect_and_run(config: &Config, state: &AgentState) -> Result<()> {
     // Replies to commands THIS node initiates (host↔host transfer source).
     let pending: ConnPending = Arc::new(RwLock::new(HashMap::new()));
 
-    // Spawn ping task
-    let ping_tx = tx.clone();
-    tokio::spawn(async move {
-        let mut ping_interval = interval(PING_INTERVAL);
-        loop {
-            ping_interval.tick().await;
-            if ping_tx.send(ClientMessage::Ping).await.is_err() {
-                break;
-            }
-        }
-    });
-
-    // Health watchdog: if no inbound traffic arrives within HEALTH_TIMEOUT,
-    // the link is presumed dead and we bail out to trigger a reconnect.
-    let mut health = interval(HEALTH_TIMEOUT);
-    health.tick().await; // consume the immediate first tick
-    let mut alive = true;
     let mut commands_handled: u64 = 0;
 
-    // Task-chain owner tick: poll owned chains, fire finished ones. Also runs
-    // right after a TaskCompleted event for near-instant follow-ups.
-    let mut chain_tick = interval(Duration::from_secs(10));
-    chain_tick.tick().await; // consume the immediate first tick
-
-    // Main loop
-    loop {
-        tokio::select! {
-            // Incoming messages from relay
-            msg = read.next() => {
-                alive = true;
-                match msg {
-                    Some(Ok(Message::Binary(bytes))) => {
-                        if matches!(ServerMessage::from_proto_bytes(&bytes), Ok(ServerMessage::Command { .. })) {
-                            commands_handled += 1;
-                        }
-                        if let Err(e) = handle_server_message(&bytes, state, &tx, &udp_transport, &pending).await {
-                            error!("Error handling message: {}", e);
-                        }
-                    }
-                    Some(Ok(Message::Ping(data))) => {
-                        // Non-blocking send via dedicated writer
-                        let _ = ws_tx.send(Message::Pong(data)).await;
-                    }
-                    Some(Ok(Message::Pong(_))) => {
-                        debug!("Received ws pong");
-                    }
-                    Some(Ok(Message::Close(_))) => {
-                        info!("Server closed connection");
-                        break;
-                    }
-                    Some(Err(e)) => {
-                        return Err(e.into());
-                    }
-                    None => {
-                        info!("Connection closed");
-                        break;
-                    }
-                    _ => {}
+    // The session loop runs inside ONE block so that every exit path —
+    // normal close, a read error, the health-timeout bail — reaches the
+    // cleanup after it (a `return`/`bail!` inside the loop used to skip it).
+    let ran: Result<()> = async {
+        // Spawn ping task
+        let ping_tx = tx.clone();
+        tokio::spawn(async move {
+            let mut ping_interval = interval(PING_INTERVAL);
+            loop {
+                ping_interval.tick().await;
+                if ping_tx.send(ClientMessage::Ping).await.is_err() {
+                    break;
                 }
             }
+        });
 
-            // Outgoing messages to relay (via dedicated writer)
-            msg = rx.recv() => {
-                if let Some(msg) = msg {
+        // Health watchdog: if no inbound traffic arrives within HEALTH_TIMEOUT,
+        // the link is presumed dead and we bail out to trigger a reconnect.
+        let mut health = interval(HEALTH_TIMEOUT);
+        health.tick().await; // consume the immediate first tick
+        let mut alive = true;
+
+        // Task-chain owner tick: poll owned chains, fire finished ones. Also runs
+        // right after a TaskCompleted event for near-instant follow-ups.
+        let mut chain_tick = interval(Duration::from_secs(10));
+        chain_tick.tick().await; // consume the immediate first tick
+
+        // Main loop
+        loop {
+            tokio::select! {
+                // Incoming messages from relay
+                msg = read.next() => {
+                    alive = true;
+                    match msg {
+                        Some(Ok(Message::Binary(bytes))) => {
+                            if matches!(ServerMessage::from_proto_bytes(&bytes), Ok(ServerMessage::Command { .. })) {
+                                commands_handled += 1;
+                            }
+                            if let Err(e) = handle_server_message(&bytes, state, &tx, &udp_transport, &pending).await {
+                                error!("Error handling message: {}", e);
+                            }
+                        }
+                        Some(Ok(Message::Ping(data))) => {
+                            // Non-blocking send via dedicated writer
+                            let _ = ws_tx.send(Message::Pong(data)).await;
+                        }
+                        Some(Ok(Message::Pong(_))) => {
+                            debug!("Received ws pong");
+                        }
+                        Some(Ok(Message::Close(_))) => {
+                            info!("Server closed connection");
+                            break;
+                        }
+                        Some(Err(e)) => {
+                            return Err(e.into());
+                        }
+                        None => {
+                            info!("Connection closed");
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+
+                // Outgoing messages to relay (via dedicated writer)
+                msg = rx.recv() => {
+                    if let Some(msg) = msg {
+                        if let Ok(bytes) = msg.to_proto_bytes() {
+                            let _ = ws_tx.send(Message::Binary(bytes)).await;
+                        }
+                    }
+                }
+
+                // UDP signaling messages to relay (via dedicated writer)
+                signal = udp_signal_rx.recv() => {
+                    if let Some(signal) = signal {
+                        let msg = match signal {
+                            SignalMessage::Offer(offer) => ClientMessage::UdpOffer(offer),
+                            SignalMessage::Answer(answer) => ClientMessage::UdpAnswer(answer),
+                            SignalMessage::Result(result) => ClientMessage::UdpResult(result),
+                        };
+                        if let Ok(bytes) = msg.to_proto_bytes() {
+                            let _ = ws_tx.send(Message::Binary(bytes)).await;
+                        }
+                    }
+                }
+
+                // Inbound application data over a UDP channel (e.g. a command whose
+                // bulk partition data was sent directly over UDP).
+                inbound = udp_inbound_rx.recv() => {
+                    if let Some((peer_session, data)) = inbound {
+                        commands_handled += 1;
+                        handle_udp_inbound(&peer_session, &data, state, &tx, &udp_transport, &pending).await;
+                    }
+                }
+
+                // Outbound agent events (e.g. autonomous task completion).
+                // `Some(event)`, same reason as the info-update branch below: a
+                // closed channel must disable the branch, not re-arm it forever.
+                Some(event) = state.next_event() => {
+                    let msg = ClientMessage::Notify { event };
                     if let Ok(bytes) = msg.to_proto_bytes() {
                         let _ = ws_tx.send(Message::Binary(bytes)).await;
                     }
+                    // A finished local task may release owned chains — tick now.
+                    spawn_chain_tick(state, &tx, &pending);
                 }
-            }
 
-            // UDP signaling messages to relay (via dedicated writer)
-            signal = udp_signal_rx.recv() => {
-                if let Some(signal) = signal {
-                    let msg = match signal {
-                        SignalMessage::Offer(offer) => ClientMessage::UdpOffer(offer),
-                        SignalMessage::Answer(answer) => ClientMessage::UdpAnswer(answer),
-                        SignalMessage::Result(result) => ClientMessage::UdpResult(result),
+                // Task-chain owner poll (recovery: sources finished while we were
+                // down / offline; also retries fire dispatches that failed).
+                _ = chain_tick.tick() => {
+                    spawn_chain_tick(state, &tx, &pending);
+                }
+
+                // Agent info update (e.g. mode change) - send UpdateAgent to relay.
+                // `Some(())` (not `_`): a closed channel yields `None` forever, and
+                // matching it would re-arm this branch every iteration — a hot spin
+                // that floods the relay. The pattern disables the branch instead.
+                Some(()) = state.next_info_update() => {
+                    let updated_info = build_agent_info(config, state.mode().await);
+                    let msg = ClientMessage::UpdateAgent {
+                        agent_info: Box::new(updated_info),
                     };
                     if let Ok(bytes) = msg.to_proto_bytes() {
                         let _ = ws_tx.send(Message::Binary(bytes)).await;
                     }
+                    debug!("Sent UpdateAgent to relay after mode change");
                 }
-            }
 
-            // Inbound application data over a UDP channel (e.g. a command whose
-            // bulk partition data was sent directly over UDP).
-            inbound = udp_inbound_rx.recv() => {
-                if let Some((peer_session, data)) = inbound {
-                    commands_handled += 1;
-                    handle_udp_inbound(&peer_session, &data, state, &tx, &udp_transport, &pending).await;
+                // Health check tick
+                _ = health.tick() => {
+                    if !alive {
+                        warn!("No activity for {:?}; treating connection as dead", HEALTH_TIMEOUT);
+                        anyhow::bail!("health timeout");
+                    }
+                    debug!("Health OK (commands handled this session: {})", commands_handled);
+                    alive = false;
                 }
-            }
-
-            // Outbound agent events (e.g. autonomous task completion).
-            // `Some(event)`, same reason as the info-update branch below: a
-            // closed channel must disable the branch, not re-arm it forever.
-            Some(event) = state.next_event() => {
-                let msg = ClientMessage::Notify { event };
-                if let Ok(bytes) = msg.to_proto_bytes() {
-                    let _ = ws_tx.send(Message::Binary(bytes)).await;
-                }
-                // A finished local task may release owned chains — tick now.
-                spawn_chain_tick(state, &tx, &pending);
-            }
-
-            // Task-chain owner poll (recovery: sources finished while we were
-            // down / offline; also retries fire dispatches that failed).
-            _ = chain_tick.tick() => {
-                spawn_chain_tick(state, &tx, &pending);
-            }
-
-            // Agent info update (e.g. mode change) - send UpdateAgent to relay.
-            // `Some(())` (not `_`): a closed channel yields `None` forever, and
-            // matching it would re-arm this branch every iteration — a hot spin
-            // that floods the relay. The pattern disables the branch instead.
-            Some(()) = state.next_info_update() => {
-                let updated_info = build_agent_info(config, state.mode().await);
-                let msg = ClientMessage::UpdateAgent {
-                    agent_info: Box::new(updated_info),
-                };
-                if let Ok(bytes) = msg.to_proto_bytes() {
-                    let _ = ws_tx.send(Message::Binary(bytes)).await;
-                }
-                debug!("Sent UpdateAgent to relay after mode change");
-            }
-
-            // Health check tick
-            _ = health.tick() => {
-                if !alive {
-                    warn!("No activity for {:?}; treating connection as dead", HEALTH_TIMEOUT);
-                    anyhow::bail!("health timeout");
-                }
-                debug!("Health OK (commands handled this session: {})", commands_handled);
-                alive = false;
             }
         }
+        Ok(())
     }
+    .await;
 
-    // Cleanup: abort writer task
+    // Cleanup: tear down this session's UDP transport first — each reconnect
+    // builds a fresh one, so without this the old channels' punch/ARQ/QUIC
+    // tasks and their bound sockets outlive the session and accumulate for
+    // the life of the process — then abort the writer task.
+    if let Err(e) = udp_transport.close_all().await {
+        debug!("UDP transport close: {}", e);
+    }
     writer_handle.abort();
     info!("Session ended after handling {} command(s)", commands_handled);
-    Ok(())
+    ran
 }
 
 async fn handle_server_message(
@@ -1190,8 +1204,17 @@ fn spawn_chain_tick(state: &AgentState, tx: &mpsc::Sender<ClientMessage>, pendin
     }
     let (st, tx2, pd) = (state.clone(), tx.clone(), pending.clone());
     tokio::spawn(async move {
+        // Release the coalescing flag on EVERY exit, a panic inside the tick
+        // included: a plain store after the await left it stuck at `true`, and
+        // chain ticks were silently disabled for the rest of the process life.
+        struct Release;
+        impl Drop for Release {
+            fn drop(&mut self) {
+                TICK_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let _release = Release;
         chain_owner_tick(&st, &tx2, &pd).await;
-        TICK_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Relaxed);
     });
 }
 

@@ -127,7 +127,6 @@ pub async fn handle_socket(
 
     let key = room_key(&room_name, &effective_token);
     let session_id = Uuid::new_v4().to_string();
-    let room = state.room(&key, &room_name);
     // A successful auth clears the IP's failure streak in the limiter.
     state.limiter.record_success(gate_ip);
 
@@ -142,6 +141,15 @@ pub async fn handle_socket(
         state.gc_room(&key);
         return;
     }
+
+    // Resolve (get-or-create) the room only AFTER that await. Resolving it
+    // before and then blocking on the send left a window in which the room's
+    // last member could leave and its cleanup garbage-collect it — the session
+    // would then register into a stale, unregistered "ghost" room: invisible
+    // to the room API, and split from anyone who re-creates the real room
+    // under the same key. From here to the session inserts below there is no
+    // await, so a GC can no longer slip in between.
+    let room = state.room(&key, &room_name);
 
     // --- 2. Outbound channel + writer task ---------------------------------
     let (tx, rx) = mpsc::channel::<Vec<u8>>(OUTBOUND_CAP);
@@ -262,6 +270,10 @@ pub async fn handle_socket(
     // Drop any in-flight requests this session initiated; their results would
     // have nowhere to go now.
     room.pending.retain(|_, origin| origin != &session_id);
+    // Same for the UDP offers it made: an entry otherwise lives until a
+    // matching answer arrives — an offer that is never answered (target gone,
+    // or simply dropped on purpose) outlived its offerer forever.
+    room.udp_offers.retain(|_, offerer| offerer != &session_id);
     state.gc_room(&key);
 }
 
@@ -282,6 +294,24 @@ fn auth_ok(state: &RelayState, provided_token: Option<&str>, auth_token: &str) -
         Some(p) => ct_eq(p, auth_token),
         None => true,
     }
+}
+
+/// Upper bound on remembered request origins per session. An entry stays
+/// until its origin disconnects (every agent of a broadcast must still be able
+/// to route its reply), so without a cap a client that keeps sending unique
+/// `request_id`s grows `room.pending` until the relay is out of memory.
+const MAX_PENDING_PER_SESSION: usize = 1024;
+
+/// Same idea for UDP offers: one lives until its answer arrives or the
+/// offerer disconnects.
+const MAX_UDP_OFFERS_PER_SESSION: usize = 256;
+
+fn pending_for(room: &Room, session_id: &str) -> usize {
+    room.pending.iter().filter(|e| e.value().as_str() == session_id).count()
+}
+
+fn offers_for(room: &Room, session_id: &str) -> usize {
+    room.udp_offers.iter().filter(|e| e.value().as_str() == session_id).count()
 }
 
 /// Route one client message. Returns `Break` to close the connection.
@@ -338,6 +368,18 @@ fn handle_client_msg(
                         error: "No matching agents found".to_string(),
                     },
                 );
+            } else if pending_for(room, session_id) >= MAX_PENDING_PER_SESSION {
+                tracing::warn!(
+                    "pending-request cap reached for a session; refusing command {request_id}"
+                );
+                send_to(
+                    self_tx,
+                    &ServerMessage::CommandError {
+                        request_id,
+                        agent_id: String::new(),
+                        error: "too many pending requests".to_string(),
+                    },
+                );
             } else {
                 // Remember who asked, so the result(s) route back to them only.
                 room.pending
@@ -384,6 +426,12 @@ fn handle_client_msg(
         // UDP Signaling: forward offer to target session (agent or MCP),
         // addressed by session id (mirrors the worker's findSocketBySession).
         ClientMessage::UdpOffer(offer) => {
+            // Bounded per offerer — an entry outlives a dropped offer until
+            // this session disconnects (see the cleanup in `handle_socket`).
+            if offers_for(room, session_id) >= MAX_UDP_OFFERS_PER_SESSION {
+                tracing::warn!("UDP offer cap reached for a session; dropping offer");
+                return ControlFlow::Continue(());
+            }
             let to_session = offer.to_session.clone();
             // Remember who offered this channel so the answer can route straight
             // back to them (works whether the offerer is a full peer or an MCP
