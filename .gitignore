@@ -37,3 +37,4 @@ logs/
 npm/bin/
 # CocoIndex Code (ccc)
 /.cocoindex_code/
+.codegraph/
